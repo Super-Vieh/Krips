@@ -8,8 +8,8 @@ class Recorder:
         self.game: Game = game
         self.all_states: list[np.ndarray] = [GameEngineEncoder.encode_states(self.game)]
 
-    def add_state(self):
-        self.all_states.append(GameEngineEncoder.encode_states(self.game))
+    def add_state(self,observation):
+        self.all_states.append(observation)
 """
     def create_transition(self) -> tuple[T.Tensor, tuple[T.Tensor, T.Tensor], float, T.Tensor, bool]:
         #this function creates small packages moves with its consequences

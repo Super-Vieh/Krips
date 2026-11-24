@@ -51,11 +51,12 @@ class KripsEnv(gymnasium.Env):
                 self.game.play_move(move)
             self.move_history.append(move)
         observation = self._observe()
+        self.recorder.add_state(observation)
         reward = self._reward()
         terminated = self._terminated()
         truncated = self._truncated()
         info = self._info()
-        self.recorder.add_state()
+
 
         return (observation,reward,terminated,truncated,info)
 

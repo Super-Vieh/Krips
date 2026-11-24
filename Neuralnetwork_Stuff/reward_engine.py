@@ -14,7 +14,7 @@ class RewardEngine():
         #every ellement in the tuple is a list of lists
         if len(recorder.all_states)<=2:
             return reward
-        current_state: np.ndarray = GameEngineEncoder.encode_states(game)
+        current_state: np.ndarray =recorder.all_states[-1]
         previous_state: np.ndarray | None = recorder.all_states[-2]
         before_previous_state: np.ndarray | None = recorder.all_states[-3]
 
