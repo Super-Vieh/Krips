@@ -37,6 +37,13 @@ html-visualisations/
 .claude/
 .playwright-mcp/
 .kun/
+.awb/
+
+# Generierte Ausgaben (Screenshots, Profiling, Evaluierungs-Logs)
+UI/screenshots/
+profiles/
+evaluation/logs/
+evaluation/environment/
 
 # Lokale Recherche-Pipeline
 tools/
