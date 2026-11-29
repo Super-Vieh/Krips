@@ -1,11 +1,50 @@
+# Virtuelle Umgebung & Python-Caches
 .venv/
-"TensorMetricBoard Logs/"
-.idea/
 *.pyc
 *.py~
 **/__pycache__/
-*.xml
-*.iml
-*.idea
-**/*tfevents*
 
+# IDE
+.idea/
+*.iml
+*.xml
+
+# Trainings-Logs & Savestates (generiert, nicht Quellcode)
+"TensorMetricBoard Logs/"
+**/*tfevents*
+Savestates/
+*.pt
+*.pth
+*.ckpt
+
+# Graphify (generierte Knowledge-Graph-Ausgabe + Tool-Konfig)
+graphify-out/
+graphify-out/.graphifyignore
+.graphify_python
+.graphify_root
+
+# Generierte Docs / Artefakte
+docs/
+
+# Lokale Test-Suite
+tests/
+
+# Recherche & generierte Inhalte
+Research/
+html-visualisations/
+
+# Lokale Agent-/Tool-Artefakte
+.claude/
+.playwright-mcp/
+.kun/
+
+# Lokale Recherche-Pipeline
+tools/
+
+# Coverage & Pytest-Caches
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+
+/QUELLEN.md
