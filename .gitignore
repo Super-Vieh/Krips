@@ -42,8 +42,7 @@ html-visualisations/
 # Generierte Ausgaben (Screenshots, Profiling, Evaluierungs-Logs)
 UI/screenshots/
 profiles/
-evaluation/logs/
-evaluation/environment/
+evaluation/
 
 # Lokale Recherche-Pipeline
 tools/
