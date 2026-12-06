@@ -10,7 +10,7 @@ from Klassen.game import Game
 from Klassen.game_factory import GameFactory
 from Klassen.move import DestinationType, Move, OriginType
 from Neuralnetwork_Stuff import GameEngineEncoder, RewardEngine, Recorder
-
+from .action_move_converter import ActionMoveConverter
 
 
 class KripsEnv(gymnasium.Env):
@@ -20,10 +20,10 @@ class KripsEnv(gymnasium.Env):
         self.game: Game | None = None
         self.game_seed: int | None = None
         self.recorder: Recorder | None = None
-
+        self.action_move_converter: ActionMoveConverter = ActionMoveConverter()
         self.action_space: spaces.Discrete = spaces.Discrete(184)
-        self.observation_space: spaces.MultiBinary = spaces.MultiBinary(1144)
-        self.move_history=[]
+        self.observation_space: spaces.MultiBinary = spaces.MultiBinary(1176)
+
 
     def reset(self, seed: int|None = None):
         super().reset(seed=seed)
@@ -35,15 +35,16 @@ class KripsEnv(gymnasium.Env):
 
         self.move_history = []
         self.recorder = Recorder(self.game)
-        return self._observe(), self._info()
+        return self._observe(), self._info(False)
 
-    def step(self, move: Move, off_turn: bool):
+    def step(self, action: int, off_turn: bool):
         if self.game is None or not self.game.is_running:
             raise RuntimeError("step() called on a finished or uninitialized game")
         if off_turn:
             legal_moves = self.game.rules.get_legal_moves_when_not_playing()
         else:
             legal_moves = self.game.rules.get_all_legal_moves()
+        move = self.action_move_converter.convert_action_to_move(action)
         if move in legal_moves:
             if off_turn:
                 self.game.play_move_off_turn(move)
@@ -53,9 +54,10 @@ class KripsEnv(gymnasium.Env):
         observation = self._observe()
         self.recorder.add_state(observation)
         reward = self._reward()
+        #print(reward)
         terminated = self._terminated()
         truncated = self._truncated()
-        info = self._info()
+        info = self._info(not off_turn)
 
 
         return (observation,reward,terminated,truncated,info)
@@ -70,24 +72,25 @@ class KripsEnv(gymnasium.Env):
         return not self.game.is_running
     def _truncated(self):
         return False
-    def _info(self)-> dict:
+    def _info(self,off_turn:bool)-> dict:
         player_number = None
         if self.game and self.game.current_player:
             player_number = self.game.current_player.player_number
+
+        legal_actions = self.action_move_converter.convert_multiple_moves_to_actions(self.legal_moves(off_turn))
         information :dict ={
-            "legal_moves":self.legal_moves(),
+            "legal_actions":legal_actions,
             "player_number":player_number
         }
         return information
-    def legal_moves(self, off_turn: bool | None = None)->list[Move]:
+    def legal_moves(self, off_turn: bool )->list[Move]:
         if self.game is None or not self.game.is_running:
             return []
-        if off_turn is None:
-            off_turn = bool(self.game.is_krips)
-        if not off_turn:
-            return self.game.rules.get_all_legal_moves()
         if  off_turn:
             return self.game.rules.get_legal_moves_when_not_playing()
+        if not off_turn:
+            return self.game.rules.get_all_legal_moves()
+
 
     def render(self):
         if self.game_seed is None:
@@ -99,6 +102,8 @@ class KripsEnv(gymnasium.Env):
 
         start_game = GameFactory().set_up_game(self.game_seed)
         return play_replay(start_game, list(self.move_history), seed=self.game_seed)
+    def save(self):
+        pass
 
     def close(self):
         self.game = None

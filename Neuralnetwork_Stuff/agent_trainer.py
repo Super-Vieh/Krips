@@ -1,180 +1,144 @@
+import os
+import random
+import shutil
 
 from Klassen import Game
-#, initialize_paechen, initialize_oponents)
-from Neuralnetwork_Stuff import Agent, DualingQNetwork, Recorder, TensorMetricBoard
+from Neuralnetwork_Stuff import Agent,QNetwork, TensorMetricBoard,Episode,HistoryBuffer
+from Gymnasium import KripsEnv,RandomBot
 
 from Neuralnetwork_Stuff.reward_engine import RewardEngine
+from Neuralnetwork_Stuff.configs import CONFIG
 
 
 class AgentTrainer:
     def __init__(self):
-        self.agent1:Agent = None
-        self.agent2:Agent = None
-        #self.load_nn()
         self.game: Game = None
         self.current_playing_agent:Agent = None
         self.tensorboard: TensorMetricBoard = TensorMetricBoard()
-        self.replay_ids: list[int] = []
+
+        self.krips_env = KripsEnv()
 
 
 
 
-    def load_nn(self, file_path1: str, file_path2: str, learnig_rate: float = 0.001) -> None:
 
+    def run_agent_batched(self, history_buffer: HistoryBuffer, configs: dict = CONFIG):
+        batch_size: int = configs["collection_batch_size"]
+        epsilon = configs["epsilon"]
+        neural_network = self.load_nn(configs["nn_file_path"], configs["learning_rate"])
+        agent = Agent(neural_network)
+        first_episode_number = len(history_buffer.history) // 2 + 1
+
+        active: list[dict] = []
+        for index in range(batch_size):
+            seed = configs["seed"] + index
+            env = KripsEnv()
+            observation, info = env.reset(seed)
+            active.append({
+                "env": env,
+                "episode_player1": Episode(1, first_episode_number + index, seed),
+                "episode_player2": Episode(2, first_episode_number + index, seed),
+                "observation": observation,
+                "legal_actions": info["legal_actions"],
+                "player_number": info["player_number"],
+                "move_number": 0,
+                "bot": RandomBot(seed),
+                "done": False,
+                "agent_off_turn": False,
+            })
+
+        def advance(game: dict, episode: Episode, off_turn: bool, action: int) -> None:
+            next_observation, done, info, move_number = self._apply_step(
+                game["env"], episode, game["observation"], game["legal_actions"],
+                action, off_turn, game["move_number"],
+            )
+            game["move_number"] = move_number
+            if done:
+                game["done"] = True
+                self._add_terminal_rewards(game["env"], game["episode_player1"], game["episode_player2"])
+                history_buffer.add_new_episode(game["episode_player1"])
+                history_buffer.add_new_episode(game["episode_player2"])
+                return
+            game["observation"] = next_observation
+            game["legal_actions"] = info["legal_actions"]
+            game["player_number"] = info["player_number"]
+
+        while active:
+            for game in active:
+                game["agent_off_turn"] = game["player_number"] == 2
+
+            for game in active:
+                if game["agent_off_turn"]:
+                    action = game["bot"].act(game["legal_actions"])
+                    advance(game, game["episode_player2"], False, action)
+
+            agent_games = [game for game in active if not game["done"]]
+            if agent_games:
+                actions = agent.select_action(
+                    [(game["observation"], game["legal_actions"]) for game in agent_games],
+                    epsilon,
+                )
+                for game, action in zip(agent_games, actions):
+                    advance(game, game["episode_player1"], game["agent_off_turn"], action)
+
+            for game in active:
+                if not game["agent_off_turn"] and not game["done"]:
+                    action = game["bot"].act_off_turn(game["legal_actions"])
+                    advance(game, game["episode_player2"], True, action)
+
+            active = [game for game in active if not game["done"]]
+
+        return history_buffer
+
+    def train_agent(self, history_buffer: HistoryBuffer, configs: dict = CONFIG):
+        neural_network = self.load_nn(configs["target_nn_file_path"], configs["learning_rate"])
+        target_network: QNetwork = QNetwork(configs["learning_rate"], configs["target_nn_file_path"])
+        target_network.load_state_dict(neural_network.state_dict())
+        target_network.requires_grad_(False)
+        agent = Agent(neural_network, target_network)
+
+        episodes: list[Episode] = [
+            episode for episode in history_buffer.history if episode.player_number == 1
+        ]
+        transitions: list[tuple] = []
+        for episode in episodes:
+            transitions.extend(episode.prepare_transitions(configs["discount_factor"]))
+        if not transitions:
+            return None
+
+        updates: int = configs["updates_per_episode"] * len(episodes)
+        total_loss: float = 0.0
+        for update in range(updates):
+            batch = random.sample(transitions, min(configs["batch_size"], len(transitions)))
+            loss = agent.train_one_turn(batch)
+            total_loss += loss
+            if (update + 1) % configs["target_update_every"] == 0:
+                agent.sync_target()
+
+        agent.nn.save_savestate()
+        if configs["target_nn_file_path"] != configs["nn_file_path"]:
+            self.copy_over_nn_file(configs["target_nn_file_path"], configs["nn_file_path"])
+        print(f"{len(episodes)} Episoden, {updates} Updates, mittlerer Loss {total_loss / updates:.4f}")
+        return None
+    def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, off_turn: bool, move_number: int) -> tuple:
+        next_observation, reward, terminated, truncated, info = env.step(action, off_turn)
+        done: bool = terminated or truncated
+        episode.add_new_step(observation, action, legal_actions, off_turn, done, reward, move_number)
+        return next_observation, done, info, move_number + 1
+
+    def _add_terminal_rewards(self, env: KripsEnv, episode_player1: Episode, episode_player2: Episode) -> None:
+        episode_player1.add_terminal_reward(RewardEngine.terminal_reward(env.game, 1))
+        episode_player2.add_terminal_reward(RewardEngine.terminal_reward(env.game, 2))
+
+
+    def load_nn(self, file_path: str, learning_rate: float) -> QNetwork:
+        nn: QNetwork = QNetwork(learning_rate, file_path)
         try:
-            nn1: DualingQNetwork = DualingQNetwork(learnig_rate, file_path1)
-            nn1.load_savestate()
-            self.agent1 =Agent(nn1)
-        except:
-            print("No savestate found for agent 1, starting from scratch")
-            nn1: DualingQNetwork = DualingQNetwork(learnig_rate, file_path1)
-            self.agent1 = Agent(nn1)
-
-        try:
-            nn2: DualingQNetwork = DualingQNetwork(learnig_rate, file_path2)
-            nn2.load_savestate()
-            self.agent2 =Agent(nn2)
-        except:
-            print("No savestate found for agent 2, starting from scratch")
-            nn2: DualingQNetwork = DualingQNetwork(learnig_rate, file_path2)
-            self.agent2 = Agent(nn2)
-
-    def train_agents_and_store(self, nr_episodes: int, steps: int, start_epsilon: float = 0.9, discount_factor: float = 0.9, epsilon_decay: float = 0.99995) -> None:
-        from Datenbank.datenbank import Database
-        db: Database = Database("Datenbank/krips_replay_store.duckdb")
-        max_number_of_moves: int = steps
-        current_epsilon: float = start_epsilon
-        current_move: int = 0
-        list_of_valid_moves: list = []
-        for episode in range(nr_episodes):
-            move: int = 0
-            id: int = self.initialize_agenttrainer_for_recorder(db)
-            self.set_game_for_agent(self.agent1)
-            self.set_game_for_agent(self.agent2)
-            print("New Episode started")
-            while move < max_number_of_moves and self.game.is_running:
-                self.check_current_agent()
-                made_moves,valid_moves, epsilon, total_reward, total_loss, list_of_valid_moves= self.current_playing_agent.train_one_turn_recorder(current_epsilon, discount_factor, epsilon_decay)
-                current_epsilon = epsilon
-                print(epsilon)
-                move += made_moves
-                current_move +=1
-                if total_loss != 0:
-                    reward_loss_ratio = total_reward / (-total_loss)
-                else:
-                    reward_loss_ratio = 0
-                if made_moves != 0:
-                    valid_moves_ratio = valid_moves / made_moves
-                else:
-                    valid_moves_ratio = 0
-
-
-                self.tensorboard.log_turn(current_move,made_moves,valid_moves, epsilon, total_reward, total_loss, reward_loss_ratio, valid_moves_ratio)
-            db.save_game_moves(list_of_valid_moves,id)
-        self.agent1.nn.save_savestate()
-        self.agent2.nn.save_savestate()
-
-    'AKTIONEN MÜSSEN EINGESPEIST WERDEN;NOCH NICHT GEMACHT'
-    def train_agents_and_replay(self, nr_episodes: int, steps: int, start_epsilon: float = 0.9, discount_factor: float = 0.9, epsilon_decay: float = 0.99995) -> None:
-        from Datenbank.datenbank import Database
-        db: Database = Database("Datenbank/krips_replay_store.duckdb")
-        max_number_of_moves: int = steps
-        current_epsilon: float = start_epsilon
-        current_move: int = 0
-        self.set_replay_ids(db)
-
-        for episode,id in zip(range(nr_episodes),self.replay_ids):
-            print(id)
-            move: int = 0
-            self.initialize_agenttrainer_for_replay(db,id)
-            self.set_game_for_agent(self.agent1)
-            self.set_game_for_agent(self.agent2)
-            print("New Episode started")
-            while move < max_number_of_moves and self.game.is_running:
-                self.check_current_agent()
-                made_moves,valid_moves, epsilon, total_reward, total_loss= self.current_playing_agent.train_one_turn_replay(current_epsilon, discount_factor, epsilon_decay)
-                current_epsilon = epsilon
-                print(epsilon)
-                move += made_moves
-                current_move +=1
-
-                if total_loss != 0:
-                    reward_loss_ratio = total_reward / (-total_loss)
-                else:
-                    reward_loss_ratio = 0
-                if made_moves != 0:
-                    valid_moves_ratio = valid_moves / made_moves
-                else:
-                    valid_moves_ratio = 0
-
-                self.tensorboard.log_turn(current_move,made_moves,valid_moves, epsilon, total_reward, total_loss, reward_loss_ratio, valid_moves_ratio)
-        self.agent1.nn.save_savestate()
-        self.agent2.nn.save_savestate()
-
-
-    def initialize_agenttrainer_for_recorder(self, db: 'Database') -> int:
-
-        self.game ,id= SpielInitialisierer.initialize_game_for_storage(db)
-        self.agent1.game = self.game
-        self.agent2.game = self.game
-        self.agent1.player = self.game.player1
-        self.agent2.player = self.game.player2
-        self.agent1.recorder = Recorder(self.game)
-        self.agent2.recorder = Recorder(self.game)
-        self.agent1.reward_engine = RewardEngine(self.game,self.agent1.recorder)
-        self.agent2.reward_engine = RewardEngine(self.game,self.agent2.recorder)
-
-        if self.game.current_player is self.agent1.player:
-            self.current_playing_agent = self.agent1
-        else:
-            self.current_playing_agent = self.agent2
-        return id
-    def initialize_agenttrainer_for_replay(self, db: 'Database', id: int) -> None:
-
-        self.game: Game = SpielInitialisierer.initialize_game_for_replay(db,id)
-        print(self.game)
-        self.agent1.game = self.game
-        self.agent2.game = self.game
-        self.agent1.player = self.game.player1
-        self.agent2.player = self.game.player2
-        self.agent1.recorder = Recorder(self.game)
-        self.agent2.recorder = Recorder(self.game)
-        self.agent1.reward_engine = RewardEngine(self.game, self.agent1.recorder)
-        self.agent2.reward_engine = RewardEngine(self.game, self.agent2.recorder)
-        self.agent1.replay_moves = db.load_game_moves(id)
-        self.agent2.replay_moves = db.load_game_moves(id)
-
-
-        if self.game.current_player is self.agent1.player:
-            self.current_playing_agent = self.agent1
-        else:
-            self.current_playing_agent = self.agent2
-
-
-
-
-    def delete_game(self) -> None:
-        del self.agent1.game
-        del self.agent1.player
-        del self.agent2.game
-        del self.agent2.player
-        del self.game
-
-    def check_current_agent(self) -> None:
-        #wenn der Spieler des Agente nicht ander reihe ist wird der momentan spielende Agent gewechselt
-        if self.game.current_player is not self.current_playing_agent.player:
-            if self.current_playing_agent == self.agent1:
-                self.current_playing_agent = self.agent2
-            else:
-                self.current_playing_agent = self.agent1
-    def set_game_for_agent(self, agent: Agent) -> None:
-        agent.game = self.game
-    def set_replay_ids(self, db: 'Database') -> None:
-        try:
-            next_id: int = db.get_next_game_id()
-            self.replay_ids= [id for id in range(1,next_id)]
-        except:
-            raise ValueError("Keine Spiele aus der Datenbank gehohlt")
-
-
-
+            nn.load_savestate()
+        except FileNotFoundError:
+            print(f"No savestate found for {file_path}, starting from scratch")
+        return nn
+    def copy_over_nn_file(self, from_path: str, to_path: str) -> None:
+        from_file: str = os.path.join("Savestates", from_path)
+        to_file: str = os.path.join("Savestates", to_path)
+        shutil.copyfile(from_file, to_file)

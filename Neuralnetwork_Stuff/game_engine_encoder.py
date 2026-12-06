@@ -22,9 +22,23 @@ class GameEngineEncoder:
 
         SPIELFELD Mitte:
         [728:1144] -> Mittelliste 8 Listen * 52
+        Aktuelle Spieler Nummer :
+        [1144:1146]
+
+
+        Längen(5 längen bits):
+
+        [1146:1151]  -> Spieler 1 Päckchen Bits
+        [1151:1156]  -> Spieler 1 Haufen Bits
+        [1156:1161]  -> Spieler 1 Dreizehner Bits
+
+        SPIELER 2:
+        [1161:1166]  -> Spieler 2 Päckchen Bits
+        [1166:1171]  -> Spieler 2 Haufen Bits
+        [1171:1176]  -> Spieler 2 Dreizehner Bits
         """
 
-        states: list = []
+        vektor: list = []
         spieler_listen: list[list[Card]] = []
         # spielerfeld listen is a list of all list that are on the playing field.
         # it is a list of lists and so are platzliste and mittlereliste. they can be added
@@ -39,12 +53,19 @@ class GameEngineEncoder:
         spieler_listen.append(game.player2.player_stock)
         spieler_listen.append(game.player2.player_waste)
         spieler_listen.append(game.player2.player_reserve)
+        for list in spieler_listen:
+            vektor+=GameEngineEncoder.transform_to_52bitvektor_last_card(list)
+        for list in spielfeld_listen:
+            vektor += GameEngineEncoder.transform_to_52bitvektor(list)
 
-        i: int = 0
-        for list in spieler_listen + spielfeld_listen:
-            i += 1
-            states += GameEngineEncoder.transform_to_52bitvektor(list)
-        return np.array(states, dtype=np.int8)
+        vektor+=GameEngineEncoder.create_player_bits(game)
+        for list in spieler_listen:
+            vektor+=GameEngineEncoder.create_pile_length_bits(list)
+
+        return np.array(vektor, dtype=np.int8)
+
+
+
     @staticmethod
     def transform_to_52bitvektor(list: list[Card]) -> list[int]:
         dict_suit: dict[CardType, int] = {
@@ -68,5 +89,53 @@ class GameEngineEncoder:
             mult: int = dict_suit[card.card_type]
             empty_list[(mult * 13) + card.card_rank.value - 1] = 1
             # der intex wird berechnet durch die art von Karte 0-3 und den Wert1-13
+
+        return empty_list
+
+    @staticmethod
+    def transform_to_52bitvektor_last_card(list: list[Card]) -> list[int]:
+        if not list:
+            empty_list: list[int] = [0] * 52
+            return empty_list
+        dict_suit: dict[CardType, int] = {
+            CardType.Pik: 0,
+            CardType.Coeur: 1,
+            CardType.Treff: 2,
+            CardType.Karro: 3
+        }
+        empty_list: list[int] = [0] * 52
+        last_card = list[-1]
+        if last_card.is_face_up:
+            bit_index= (13* dict_suit[last_card.card_type]+last_card.card_rank.value)-1
+            empty_list[bit_index] = 1
+            return empty_list
+        else:
+            return empty_list
+    @staticmethod
+    def create_player_bits(game:Game)-> list[int]:
+        if not game:
+            raise ValueError("No Game")
+        empty_list: list[int] = [0] * 2
+        if game.current_player.player_number ==1:
+            empty_list[0] = 1
+        else:
+            empty_list[1] = 1
+        return empty_list
+    @staticmethod
+    def create_pile_length_bits(list:list[Card])-> list[int]:
+        empty_list: list[int] = [0] * 5
+        if not list:
+            empty_list[0] = 0
+            return empty_list
+        if len(list)>32:
+            empty_list[4]=1
+        elif len(list) >16:
+            empty_list[3]=1
+        elif len(list)>6:
+            empty_list[2]=1
+        elif len(list)>1:
+            empty_list[1]=1
+        elif len(list)==1:
+            empty_list[0]=1
 
         return empty_list

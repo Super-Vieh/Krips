@@ -28,12 +28,11 @@ class Rules:
 
     def get_legal_moves_when_not_playing(self)->list[Move]:
         legal_moves :list[Move] = []
-        if self.game.is_krips:
-            legal_moves.append(Move(OriginType.KRIPS,1,DestinationType.KRIPS,1))#Krips
-            return legal_moves
-        else:
-            legal_moves.append(Move(OriginType.KRIPS,0,DestinationType.KRIPS,0))#Nothing
-            return legal_moves
+        legal_moves.append(Move(OriginType.KRIPS,1,DestinationType.KRIPS,1))#Krips
+
+
+        legal_moves.append(Move(OriginType.KRIPS,0,DestinationType.KRIPS,0))#Nothing
+        return legal_moves
 
     def can_end_turn(self) -> bool:
         if self.current_player.player_stock and self.current_player.player_stock[-1].is_face_up== True:

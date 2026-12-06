@@ -145,7 +145,6 @@ class Game:
                         self.is_krips = self.rules.move_is_krips(action)
                         self.play_tableau_on_opponent(action)
                         applied = True
-
         if not applied:
             return
 
@@ -154,9 +153,10 @@ class Game:
         self.stalemate()
         if self.rules.has_game_ended():
             self.rules.conclude_game()
-    def play_move_off_turn(self, krips_call: Move) -> None:
-        if krips_call in self.rules.get_legal_moves_when_not_playing():
+    def play_move_off_turn(self, move: Move) -> None:
+        if move.origin_type == OriginType.KRIPS and move.origin_value == 1:
             self.call_krips()
+
 
 
 

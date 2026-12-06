@@ -30,7 +30,13 @@ class RewardEngine():
         #    print_sidesplus(game)
         #    print_bot(game)
         return reward
-
+    @staticmethod
+    def terminal_reward(game: Game, player_number: int) -> float:
+        if game.player1.won:
+            return 100.0 if player_number == 1 else -100.0
+        if game.player2.won:
+            return 100.0 if player_number == 2 else -100.0
+        return 0.0
     #first only this function to test if the nn can atleast do leagal moves
     @staticmethod
     def did_an_action_do_something(previous_state:np.ndarray, current_state:np.ndarray)->bool:

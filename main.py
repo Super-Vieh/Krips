@@ -1,10 +1,21 @@
 import time
+from idlelib.history import History
 
 from Gymnasium import KripsEnv, RandomBot,LeakyRuleBasedBot
 import random
+from Neuralnetwork_Stuff import Agent, DualingQNetwork, Recorder
+from Neuralnetwork_Stuff.agent_trainer import AgentTrainer
+from Neuralnetwork_Stuff import HistoryBuffer
+from Neuralnetwork_Stuff.configs import CONFIG
 
 def main() -> None:
 
+    agent_trainer =AgentTrainer()
+    history_buffer: HistoryBuffer = HistoryBuffer()
+    history_buffer =agent_trainer.run_agent_batched(history_buffer)
+    for _ in range(CONFIG["training_rounds"]):
+        agent_trainer.train_agent(history_buffer)
+"""
     #seed = random.randint(0, 2 ** 32 - 1)
     seed = 44
     start = time.perf_counter()
@@ -40,7 +51,7 @@ def main() -> None:
     print(dauer)
 
 
-
+"""
 
 
 
@@ -49,7 +60,6 @@ def main() -> None:
 # GUI- und Trainings-Variante. Die schweren Importe werden nur dort gebraucht:
 # from Datenbank.datenbank import Database
 # from Pygame import GUI, MKarte
-# from Neuralnetwork_Stuff import Agent, DualingQNetwork, Recorder, AgentTrainer
 """
 
     for i in range(0,40):
