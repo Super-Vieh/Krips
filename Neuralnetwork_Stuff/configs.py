@@ -1,0 +1,17 @@
+CONFIG: dict = {
+    "epsilon": 1.0,
+    "epsilon_decay": 0.9,
+    "epsilon_min": 0.01,
+    "learning_rate": 0.0005,
+    "discount_factor": 0.99,
+    "batch_size": 512,
+    "collection_batch_size": 512,
+    "updates_per_episode": 1,
+    "training_rounds": 100,
+    "seed": None,
+    "target_update_every": 200,
+    "log_every": 50,
+    "replay_buffer_size": 4000,
+    "nn_file_path": "Agent2.txt",
+    "target_nn_file_path": "Agent3.txt",
+}

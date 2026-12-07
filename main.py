@@ -12,9 +12,40 @@ def main() -> None:
 
     agent_trainer =AgentTrainer()
     history_buffer: HistoryBuffer = HistoryBuffer()
-    history_buffer =agent_trainer.run_agent_batched(history_buffer)
-    for _ in range(CONFIG["training_rounds"]):
-        agent_trainer.train_agent(history_buffer)
+    epsilon = CONFIG["epsilon"]
+    for round_index in range(CONFIG["training_rounds"]):
+        seed = CONFIG["seed"] if CONFIG["seed"] is not None else random.randrange(2 ** 32)
+        round_config = dict(CONFIG, seed=seed, epsilon=epsilon)
+        previous_episodes = len(history_buffer.history)
+        collection_start = time.perf_counter()
+        history_buffer = agent_trainer.run_agent_batched(history_buffer, round_config)
+        collection_end = time.perf_counter()
+        agent_episodes = [
+            episode for episode in history_buffer.history[previous_episodes:]
+            if episode.player_number == 1
+        ]
+        if agent_episodes:
+            mean_length = sum(episode.get_episode_length() for episode in agent_episodes) / len(agent_episodes)
+            mean_reward = sum(episode.get_total_rewards() for episode in agent_episodes) / len(agent_episodes)
+            wins = sum(1 for episode in agent_episodes if episode.terminal_reward > 0)
+            losses = sum(1 for episode in agent_episodes if episode.terminal_reward < 0)
+            agent_trainer.tensorboard.log_games(
+                round_index, mean_length, mean_reward,
+                wins / len(agent_episodes), losses / len(agent_episodes),
+                (len(agent_episodes) - wins - losses) / len(agent_episodes),
+            )
+        history_buffer.trim(CONFIG["replay_buffer_size"])
+        training_start = time.perf_counter()
+        mean_loss = agent_trainer.train_agent(history_buffer, round_config)
+        training_end = time.perf_counter()
+        if mean_loss is not None:
+            agent_trainer.tensorboard.log_round(
+                round_index, epsilon, mean_loss, len(history_buffer.history),
+                collection_end - collection_start, training_end - training_start,
+            )
+        epsilon = max(CONFIG["epsilon_min"], epsilon * CONFIG["epsilon_decay"])
+        print(f"Runde {round_index + 1}/{CONFIG['training_rounds']}: seed {seed}, epsilon {epsilon:.4f}")
+    agent_trainer.tensorboard.close()
 """
     #seed = random.randint(0, 2 ** 32 - 1)
     seed = 44

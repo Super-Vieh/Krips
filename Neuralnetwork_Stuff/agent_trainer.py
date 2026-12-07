@@ -15,6 +15,7 @@ class AgentTrainer:
         self.game: Game = None
         self.current_playing_agent:Agent = None
         self.tensorboard: TensorMetricBoard = TensorMetricBoard()
+        self.update_step: int = 0
 
         self.krips_env = KripsEnv()
 
@@ -112,14 +113,18 @@ class AgentTrainer:
             batch = random.sample(transitions, min(configs["batch_size"], len(transitions)))
             loss = agent.train_one_turn(batch)
             total_loss += loss
+            self.update_step += 1
+            if self.update_step % configs["log_every"] == 0:
+                self.tensorboard.log_train(self.update_step, loss)
             if (update + 1) % configs["target_update_every"] == 0:
                 agent.sync_target()
 
         agent.nn.save_savestate()
         if configs["target_nn_file_path"] != configs["nn_file_path"]:
             self.copy_over_nn_file(configs["target_nn_file_path"], configs["nn_file_path"])
-        print(f"{len(episodes)} Episoden, {updates} Updates, mittlerer Loss {total_loss / updates:.4f}")
-        return None
+        mean_loss: float = total_loss / updates
+        print(f"{len(episodes)} Episoden, {updates} Updates, mittlerer Loss {mean_loss:.4f}")
+        return mean_loss
     def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, off_turn: bool, move_number: int) -> tuple:
         next_observation, reward, terminated, truncated, info = env.step(action, off_turn)
         done: bool = terminated or truncated

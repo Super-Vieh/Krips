@@ -10,6 +10,10 @@ class HistoryBuffer:
     def add_new_episode(self,episode: Episode):
         self.history.append(episode)
 
+    def trim(self,max_episodes:int)->None:
+        if max_episodes is not None and len(self.history) > max_episodes:
+            self.history = self.history[-max_episodes:]
+
     def get_episodes_by_id(self,episode_id:int)->list[Episode]:
         episodes = []
         for episode in self.history:

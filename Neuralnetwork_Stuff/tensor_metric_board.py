@@ -16,6 +16,23 @@ class TensorMetricBoard:
         self.writer.add_scalar('turn/reward_loss_ratio', reward_loss_ratio, current_move)
         self.writer.add_scalar('turn/valid_moves_ratio', valid_moves_ratio, current_move)
 
+    def log_train(self, step: int, loss: float) -> None:
+        self.writer.add_scalar('train/loss', loss, step)
+
+    def log_round(self, round_index: int, epsilon: float, mean_loss: float, buffer_episodes: int, collection_seconds: float, training_seconds: float) -> None:
+        self.writer.add_scalar('train/epsilon', epsilon, round_index)
+        self.writer.add_scalar('train/mean_loss', mean_loss, round_index)
+        self.writer.add_scalar('data/buffer_episodes', buffer_episodes, round_index)
+        self.writer.add_scalar('perf/collection_seconds', collection_seconds, round_index)
+        self.writer.add_scalar('perf/training_seconds', training_seconds, round_index)
+
+    def log_games(self, round_index: int, mean_length: float, mean_reward: float, win_rate: float, loss_rate: float, draw_rate: float) -> None:
+        self.writer.add_scalar('game/mean_length', mean_length, round_index)
+        self.writer.add_scalar('game/mean_reward', mean_reward, round_index)
+        self.writer.add_scalar('game/win_rate', win_rate, round_index)
+        self.writer.add_scalar('game/loss_rate', loss_rate, round_index)
+        self.writer.add_scalar('game/draw_rate', draw_rate, round_index)
+
 
 
 
