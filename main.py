@@ -10,15 +10,17 @@ from Neuralnetwork_Stuff.configs import CONFIG
 
 def main() -> None:
 
-    agent_trainer =AgentTrainer(CONFIG)
-    history_buffer: HistoryBuffer = HistoryBuffer()
+    history_buffer: HistoryBuffer = HistoryBuffer(
+        max_episodes=CONFIG["replay_buffer_size"]
+    )
+    agent_trainer = AgentTrainer(CONFIG, history_buffer)
     epsilon = CONFIG["epsilon"]
     for round_index in range(CONFIG["training_rounds"]):
         seed = CONFIG["seed"] if CONFIG["seed"] is not None else random.randrange(2 ** 32)
         round_config = dict(CONFIG, seed=seed, epsilon=epsilon)
         previous_episodes = len(history_buffer.history)
         collection_start = time.perf_counter()
-        history_buffer = agent_trainer.run_agent_batched(history_buffer, round_config)
+        history_buffer = agent_trainer.run_agent_batched(round_config)
         collection_end = time.perf_counter()
         agent_episodes = [
             episode for episode in history_buffer.history[previous_episodes:]
@@ -35,9 +37,9 @@ def main() -> None:
                 wins / len(agent_episodes), losses / len(agent_episodes),
                 draws / len(agent_episodes),
             )
-        history_buffer.trim(CONFIG["replay_buffer_size"])
+        history_buffer.trim()
         training_start = time.perf_counter()
-        mean_loss = agent_trainer.train_agent(history_buffer, round_config, len(agent_episodes))
+        mean_loss = agent_trainer.train_agent(round_config, len(agent_episodes))
         training_end = time.perf_counter()
         if mean_loss is not None:
             agent_trainer.tensorboard.log_round(

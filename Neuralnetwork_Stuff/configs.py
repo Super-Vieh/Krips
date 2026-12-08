@@ -3,7 +3,7 @@ CONFIG: dict = {
     "epsilon_decay": 0.9,
     "epsilon_min": 0.01,
     "learning_rate": 0.0005,
-    "discount_factor": 0.99,
+    "discount_factor": 0.995,
     "batch_size": 128,
     "collection_batch_size": 512,
     "updates_per_episode": 16,

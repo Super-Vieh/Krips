@@ -9,16 +9,22 @@ from Agent.normal_q_learning import QNetwork
 from Neuralnetwork_Stuff import TensorMetricBoard,Episode,HistoryBuffer
 from Gymnasium import KripsEnv,RandomBot
 
-from Neuralnetwork_Stuff.reward_engine import RewardEngine
+from Neuralnetwork_Stuff.episode_service import EpisodeService
 from Neuralnetwork_Stuff.configs import CONFIG
 
 
 class AgentTrainer:
-    def __init__(self, configs: dict = CONFIG):
+    def __init__(self, configs: dict = CONFIG, history_buffer: HistoryBuffer | None = None):
         self.game: Game = None
         self.current_playing_agent: AgentDQN = None
         self.tensorboard: TensorMetricBoard = TensorMetricBoard(configs["tensorboard_log_dir"])
         self.update_step: int = 0
+        self.history_buffer: HistoryBuffer = (
+            history_buffer
+            if history_buffer is not None
+            else HistoryBuffer(max_episodes=configs.get("replay_buffer_size"))
+        )
+        self.episode_service: EpisodeService = EpisodeService(self.history_buffer)
 
         self.krips_env = KripsEnv(
             action_count=configs["action_count"],
@@ -31,7 +37,7 @@ class AgentTrainer:
 
 
 
-    def run_agent_batched(self, history_buffer: HistoryBuffer, configs: dict = CONFIG):
+    def run_agent_batched(self, configs: dict = CONFIG):
         batch_size: int = configs["collection_batch_size"]
         epsilon = configs["epsilon"]
         neural_network = self.load_nn(configs["nn_file_path"], configs)
@@ -40,7 +46,7 @@ class AgentTrainer:
             loss=configs["loss"],
             gradient_clip_norm=configs["gradient_clip_norm"],
         )
-        first_episode_number = len(history_buffer.history) // 2 + 1
+        first_episode_number = self.episode_service.next_episode_id()
 
         active: list[dict] = []
         for index in range(batch_size):
@@ -74,8 +80,9 @@ class AgentTrainer:
             if done:
                 game["done"] = True
                 self._add_terminal_rewards(game["env"], game["episode_player1"], game["episode_player2"], configs)
-                history_buffer.add_new_episode(game["episode_player1"])
-                history_buffer.add_new_episode(game["episode_player2"])
+                self.episode_service.save_pair(
+                    game["episode_player1"], game["episode_player2"]
+                )
                 return
             game["observation"] = next_observation
             game["legal_actions"] = info["legal_actions"]
@@ -106,9 +113,9 @@ class AgentTrainer:
 
             active = [game for game in active if not game["done"]]
 
-        return history_buffer
+        return self.history_buffer
 
-    def train_agent(self, history_buffer: HistoryBuffer, configs: dict = CONFIG, new_episode_count: int | None = None):
+    def train_agent(self, configs: dict = CONFIG, new_episode_count: int | None = None):
         neural_network = self.load_nn(configs["target_nn_file_path"], configs)
         target_network: QNetwork = self._create_nn(configs["target_nn_file_path"], configs)
         agent = AgentDoubleDQN(
@@ -121,11 +128,13 @@ class AgentTrainer:
         target_network.requires_grad_(False)
 
         episodes: list[Episode] = [
-            episode for episode in history_buffer.history if episode.player_number == 1
+            episode for episode in self.episode_service.history if episode.player_number == 1
         ]
         transitions: list[tuple] = []
         for episode in episodes:
-            transitions.extend(episode.prepare_transitions(configs["discount_factor"]))
+            transitions.extend(
+                self.episode_service.prepare_transitions(episode, configs["discount_factor"])
+            )
         if not transitions:
             return None
 
@@ -156,14 +165,18 @@ class AgentTrainer:
     def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, off_turn: bool, move_number: int) -> tuple:
         next_observation, reward, terminated, truncated, info = env.step(action, off_turn)
         done: bool = terminated or truncated
-        episode.add_new_step(observation, action, legal_actions, off_turn, done, reward, move_number)
+        self.episode_service.add_new_step(
+            episode, observation, action, legal_actions, off_turn, done, reward, move_number
+        )
         return next_observation, done, info, move_number + 1
 
     def _add_terminal_rewards(self, env: KripsEnv, episode_player1: Episode, episode_player2: Episode, configs: dict = CONFIG) -> None:
-        episode_player1.add_terminal_reward(RewardEngine.terminal_reward(env.game, 1, configs["reward"]))
-        episode_player2.add_terminal_reward(RewardEngine.terminal_reward(env.game, 2, configs["reward"]))
-        episode_player1.terminal_outcome = RewardEngine.terminal_outcome(env.game, 1)
-        episode_player2.terminal_outcome = RewardEngine.terminal_outcome(env.game, 2)
+        self.episode_service.finalize_pair(
+            episode_player1,
+            episode_player2,
+            env.game,
+            configs["reward"],
+        )
 
 
     def load_nn(self, file_path: str, configs: dict = CONFIG) -> QNetwork:

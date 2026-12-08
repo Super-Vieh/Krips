@@ -32,12 +32,13 @@ class AgentDQN(Agent):
         if not batch:
             raise ValueError("Empty batch")
 
-        states = T.stack([T.as_tensor(sample[0], dtype=T.float32) for sample in batch])
-        q_values = self.mask_actions(
-            self.nn.forward(states),
-            [sample[1] for sample in batch],
-        )
-        greedy_actions = q_values.argmax(dim=1)
+        with T.no_grad():
+            states = T.stack([T.as_tensor(sample[0], dtype=T.float32) for sample in batch])
+            q_values = self.mask_actions(
+                self.nn.forward(states),
+                [sample[1] for sample in batch],
+            )
+            greedy_actions = q_values.argmax(dim=1)
 
         selected_actions: list[int] = []
         for row, (_, legal_actions) in enumerate(batch):
