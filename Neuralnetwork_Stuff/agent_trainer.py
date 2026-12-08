@@ -111,14 +111,14 @@ class AgentTrainer:
     def train_agent(self, history_buffer: HistoryBuffer, configs: dict = CONFIG, new_episode_count: int | None = None):
         neural_network = self.load_nn(configs["target_nn_file_path"], configs)
         target_network: QNetwork = self._create_nn(configs["target_nn_file_path"], configs)
-        target_network.load_state_dict(neural_network.state_dict())
-        target_network.requires_grad_(False)
         agent = AgentDoubleDQN(
             neural_network,
             target_network,
             loss=configs["loss"],
             gradient_clip_norm=configs["gradient_clip_norm"],
         )
+        agent.sync_target()
+        target_network.requires_grad_(False)
 
         episodes: list[Episode] = [
             episode for episode in history_buffer.history if episode.player_number == 1
