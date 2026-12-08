@@ -117,7 +117,7 @@ class AgentTrainer:
             loss=configs["loss"],
             gradient_clip_norm=configs["gradient_clip_norm"],
         )
-        agent.sync_target()
+        agent.sync_target()# target network gets created
         target_network.requires_grad_(False)
 
         episodes: list[Episode] = [
@@ -132,9 +132,11 @@ class AgentTrainer:
         if new_episode_count is None:
             new_episode_count = len(episodes)
         updates: int = configs["updates_per_episode"] * new_episode_count
+
         if updates <= 0:
             return None
         total_loss: float = 0.0
+
         for update in range(updates):
             batch = random.sample(transitions, min(configs["batch_size"], len(transitions)))
             loss = agent.train_one_turn(batch)
@@ -145,7 +147,7 @@ class AgentTrainer:
             if (update + 1) % configs["target_update_every"] == 0:
                 agent.sync_target()
 
-        agent.nn.save_savestate()
+        agent.save(os.path.join(configs["savestate_dir"], configs["target_nn_file_path"]))
         if configs["target_nn_file_path"] != configs["nn_file_path"]:
             self.copy_over_nn_file(configs["target_nn_file_path"], configs["nn_file_path"], configs["savestate_dir"])
         mean_loss: float = total_loss / updates

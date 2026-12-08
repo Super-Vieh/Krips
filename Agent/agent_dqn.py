@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import torch as T
 import torch.nn.functional as F
@@ -134,6 +136,9 @@ class AgentDQN(Agent):
         return masks
 
     def save(self, path: str) -> None:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         T.save(self.nn.state_dict(), path)
 
     def load(self, path: str) -> None:
