@@ -4,12 +4,17 @@ import shutil
 
 from Klassen import Game
 from Agent.agent_dqn import AgentDQN
+from Agent.agent_double_dqn import AgentDoubleDQN
 from Agent.normal_q_learning import QNetwork
 from Neuralnetwork_Stuff import TensorMetricBoard,Episode,HistoryBuffer
 from Gymnasium import KripsEnv,RandomBot
 
 from Neuralnetwork_Stuff.reward_engine import RewardEngine
 from Neuralnetwork_Stuff.configs import CONFIG
+
+
+def _agent_class(configs: dict) -> type[AgentDQN]:
+    return AgentDoubleDQN if configs.get("double_dqn", False) else AgentDQN
 
 
 class AgentTrainer:
@@ -34,7 +39,7 @@ class AgentTrainer:
         batch_size: int = configs["collection_batch_size"]
         epsilon = configs["epsilon"]
         neural_network = self.load_nn(configs["nn_file_path"], configs)
-        agent = AgentDQN(
+        agent = _agent_class(configs)(
             neural_network,
             loss=configs["loss"],
             gradient_clip_norm=configs["gradient_clip_norm"],
@@ -112,7 +117,7 @@ class AgentTrainer:
         target_network: QNetwork = self._create_nn(configs["target_nn_file_path"], configs)
         target_network.load_state_dict(neural_network.state_dict())
         target_network.requires_grad_(False)
-        agent = AgentDQN(
+        agent = _agent_class(configs)(
             neural_network,
             target_network,
             loss=configs["loss"],

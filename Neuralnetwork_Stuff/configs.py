@@ -22,6 +22,7 @@ CONFIG: dict = {
     "device": "auto",
     "loss": "smooth_l1",
     "gradient_clip_norm": 1.0,
+    "double_dqn": True,
     # Environment / Reward
     "max_episode_steps": None,
     "reward": {
