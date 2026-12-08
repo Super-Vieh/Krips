@@ -15,14 +15,27 @@ from .action_move_converter import ActionMoveConverter
 
 class KripsEnv(gymnasium.Env):
 
-    def __init__(self):
+    def __init__(
+        self,
+        action_count: int = 184,
+        observation_size: int = 1176,
+        reward_config: dict | None = None,
+        max_episode_steps: int | None = None,
+    ):
         super().__init__()
         self.game: Game | None = None
         self.game_seed: int | None = None
         self.recorder: Recorder | None = None
         self.action_move_converter: ActionMoveConverter = ActionMoveConverter()
-        self.action_space: spaces.Discrete = spaces.Discrete(184)
-        self.observation_space: spaces.MultiBinary = spaces.MultiBinary(1176)
+        self.reward_config: dict | None = reward_config
+        self.max_episode_steps: int | None = max_episode_steps
+        self.action_space: spaces.Discrete = spaces.Discrete(action_count)
+        self.observation_space: spaces.MultiBinary = spaces.MultiBinary(observation_size)
+        if action_count != self.action_move_converter.action_count:
+            raise ValueError(
+                f"action_count {action_count} passt nicht zum ActionMoveConverter "
+                f"({self.action_move_converter.action_count})"
+            )
 
 
     def reset(self, seed: int|None = None):
@@ -66,12 +79,14 @@ class KripsEnv(gymnasium.Env):
         return GameEngineEncoder.encode_states(self.game)
 
     def _reward(self):
-        return RewardEngine.reward(self.game, self.recorder)
+        return RewardEngine.reward(self.game, self.recorder, self.reward_config)
 
     def _terminated(self):
         return not self.game.is_running
     def _truncated(self):
-        return False
+        if self.max_episode_steps is None:
+            return False
+        return len(self.move_history) >= self.max_episode_steps
     def _info(self,off_turn:bool)-> dict:
         player_number = None
         if self.game and self.game.current_player:

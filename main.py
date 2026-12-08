@@ -3,14 +3,14 @@ from idlelib.history import History
 
 from Gymnasium import KripsEnv, RandomBot,LeakyRuleBasedBot
 import random
-from Neuralnetwork_Stuff import Agent, DualingQNetwork, Recorder
+from Neuralnetwork_Stuff import DualingQNetwork, Recorder
 from Neuralnetwork_Stuff.agent_trainer import AgentTrainer
 from Neuralnetwork_Stuff import HistoryBuffer
 from Neuralnetwork_Stuff.configs import CONFIG
 
 def main() -> None:
 
-    agent_trainer =AgentTrainer()
+    agent_trainer =AgentTrainer(CONFIG)
     history_buffer: HistoryBuffer = HistoryBuffer()
     epsilon = CONFIG["epsilon"]
     for round_index in range(CONFIG["training_rounds"]):
@@ -27,16 +27,17 @@ def main() -> None:
         if agent_episodes:
             mean_length = sum(episode.get_episode_length() for episode in agent_episodes) / len(agent_episodes)
             mean_reward = sum(episode.get_total_rewards() for episode in agent_episodes) / len(agent_episodes)
-            wins = sum(1 for episode in agent_episodes if episode.terminal_reward > 0)
-            losses = sum(1 for episode in agent_episodes if episode.terminal_reward < 0)
+            wins = sum(1 for episode in agent_episodes if episode.terminal_outcome == "win")
+            losses = sum(1 for episode in agent_episodes if episode.terminal_outcome == "loss")
+            draws = sum(1 for episode in agent_episodes if episode.terminal_outcome == "draw")
             agent_trainer.tensorboard.log_games(
                 round_index, mean_length, mean_reward,
                 wins / len(agent_episodes), losses / len(agent_episodes),
-                (len(agent_episodes) - wins - losses) / len(agent_episodes),
+                draws / len(agent_episodes),
             )
         history_buffer.trim(CONFIG["replay_buffer_size"])
         training_start = time.perf_counter()
-        mean_loss = agent_trainer.train_agent(history_buffer, round_config)
+        mean_loss = agent_trainer.train_agent(history_buffer, round_config, len(agent_episodes))
         training_end = time.perf_counter()
         if mean_loss is not None:
             agent_trainer.tensorboard.log_round(

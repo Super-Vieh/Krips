@@ -20,6 +20,7 @@ class Episode:
         self.terminated: list[np.ndarray] = []
         self.rewards: list[float] = []
         self.terminal_reward: float = 0.0
+        self.terminal_outcome: str | None = None
 
     def add_new_step(self,state:np.ndarray,action:np.ndarray,legal_action:np.ndarray,off_turn:np.ndarray,terminated:np.ndarray,reward:float,move_number:int):
         if any(v is None for v in (state,action,legal_action,off_turn,terminated,reward,move_number)):

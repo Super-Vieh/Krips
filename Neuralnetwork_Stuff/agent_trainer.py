@@ -3,7 +3,9 @@ import random
 import shutil
 
 from Klassen import Game
-from Neuralnetwork_Stuff import Agent,QNetwork, TensorMetricBoard,Episode,HistoryBuffer
+from Agent.agent_dqn import AgentDQN
+from Agent.normal_q_learning import QNetwork
+from Neuralnetwork_Stuff import TensorMetricBoard,Episode,HistoryBuffer
 from Gymnasium import KripsEnv,RandomBot
 
 from Neuralnetwork_Stuff.reward_engine import RewardEngine
@@ -11,13 +13,18 @@ from Neuralnetwork_Stuff.configs import CONFIG
 
 
 class AgentTrainer:
-    def __init__(self):
+    def __init__(self, configs: dict = CONFIG):
         self.game: Game = None
-        self.current_playing_agent:Agent = None
-        self.tensorboard: TensorMetricBoard = TensorMetricBoard()
+        self.current_playing_agent: AgentDQN = None
+        self.tensorboard: TensorMetricBoard = TensorMetricBoard(configs["tensorboard_log_dir"])
         self.update_step: int = 0
 
-        self.krips_env = KripsEnv()
+        self.krips_env = KripsEnv(
+            action_count=configs["action_count"],
+            observation_size=configs["observation_size"],
+            reward_config=configs["reward"],
+            max_episode_steps=configs["max_episode_steps"],
+        )
 
 
 
@@ -26,14 +33,23 @@ class AgentTrainer:
     def run_agent_batched(self, history_buffer: HistoryBuffer, configs: dict = CONFIG):
         batch_size: int = configs["collection_batch_size"]
         epsilon = configs["epsilon"]
-        neural_network = self.load_nn(configs["nn_file_path"], configs["learning_rate"])
-        agent = Agent(neural_network)
+        neural_network = self.load_nn(configs["nn_file_path"], configs)
+        agent = AgentDQN(
+            neural_network,
+            loss=configs["loss"],
+            gradient_clip_norm=configs["gradient_clip_norm"],
+        )
         first_episode_number = len(history_buffer.history) // 2 + 1
 
         active: list[dict] = []
         for index in range(batch_size):
             seed = configs["seed"] + index
-            env = KripsEnv()
+            env = KripsEnv(
+                action_count=configs["action_count"],
+                observation_size=configs["observation_size"],
+                reward_config=configs["reward"],
+                max_episode_steps=configs["max_episode_steps"],
+            )
             observation, info = env.reset(seed)
             active.append({
                 "env": env,
@@ -56,7 +72,7 @@ class AgentTrainer:
             game["move_number"] = move_number
             if done:
                 game["done"] = True
-                self._add_terminal_rewards(game["env"], game["episode_player1"], game["episode_player2"])
+                self._add_terminal_rewards(game["env"], game["episode_player1"], game["episode_player2"], configs)
                 history_buffer.add_new_episode(game["episode_player1"])
                 history_buffer.add_new_episode(game["episode_player2"])
                 return
@@ -91,12 +107,17 @@ class AgentTrainer:
 
         return history_buffer
 
-    def train_agent(self, history_buffer: HistoryBuffer, configs: dict = CONFIG):
-        neural_network = self.load_nn(configs["target_nn_file_path"], configs["learning_rate"])
-        target_network: QNetwork = QNetwork(configs["learning_rate"], configs["target_nn_file_path"])
+    def train_agent(self, history_buffer: HistoryBuffer, configs: dict = CONFIG, new_episode_count: int | None = None):
+        neural_network = self.load_nn(configs["target_nn_file_path"], configs)
+        target_network: QNetwork = self._create_nn(configs["target_nn_file_path"], configs)
         target_network.load_state_dict(neural_network.state_dict())
         target_network.requires_grad_(False)
-        agent = Agent(neural_network, target_network)
+        agent = AgentDQN(
+            neural_network,
+            target_network,
+            loss=configs["loss"],
+            gradient_clip_norm=configs["gradient_clip_norm"],
+        )
 
         episodes: list[Episode] = [
             episode for episode in history_buffer.history if episode.player_number == 1
@@ -107,7 +128,11 @@ class AgentTrainer:
         if not transitions:
             return None
 
-        updates: int = configs["updates_per_episode"] * len(episodes)
+        if new_episode_count is None:
+            new_episode_count = len(episodes)
+        updates: int = configs["updates_per_episode"] * new_episode_count
+        if updates <= 0:
+            return None
         total_loss: float = 0.0
         for update in range(updates):
             batch = random.sample(transitions, min(configs["batch_size"], len(transitions)))
@@ -121,9 +146,9 @@ class AgentTrainer:
 
         agent.nn.save_savestate()
         if configs["target_nn_file_path"] != configs["nn_file_path"]:
-            self.copy_over_nn_file(configs["target_nn_file_path"], configs["nn_file_path"])
+            self.copy_over_nn_file(configs["target_nn_file_path"], configs["nn_file_path"], configs["savestate_dir"])
         mean_loss: float = total_loss / updates
-        print(f"{len(episodes)} Episoden, {updates} Updates, mittlerer Loss {mean_loss:.4f}")
+        print(f"{len(episodes)} Episoden im Buffer ({new_episode_count} neu), {updates} Updates, mittlerer Loss {mean_loss:.4f}")
         return mean_loss
     def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, off_turn: bool, move_number: int) -> tuple:
         next_observation, reward, terminated, truncated, info = env.step(action, off_turn)
@@ -131,19 +156,32 @@ class AgentTrainer:
         episode.add_new_step(observation, action, legal_actions, off_turn, done, reward, move_number)
         return next_observation, done, info, move_number + 1
 
-    def _add_terminal_rewards(self, env: KripsEnv, episode_player1: Episode, episode_player2: Episode) -> None:
-        episode_player1.add_terminal_reward(RewardEngine.terminal_reward(env.game, 1))
-        episode_player2.add_terminal_reward(RewardEngine.terminal_reward(env.game, 2))
+    def _add_terminal_rewards(self, env: KripsEnv, episode_player1: Episode, episode_player2: Episode, configs: dict = CONFIG) -> None:
+        episode_player1.add_terminal_reward(RewardEngine.terminal_reward(env.game, 1, configs["reward"]))
+        episode_player2.add_terminal_reward(RewardEngine.terminal_reward(env.game, 2, configs["reward"]))
+        episode_player1.terminal_outcome = RewardEngine.terminal_outcome(env.game, 1)
+        episode_player2.terminal_outcome = RewardEngine.terminal_outcome(env.game, 2)
 
 
-    def load_nn(self, file_path: str, learning_rate: float) -> QNetwork:
-        nn: QNetwork = QNetwork(learning_rate, file_path)
+    def load_nn(self, file_path: str, configs: dict = CONFIG) -> QNetwork:
+        nn: QNetwork = self._create_nn(file_path, configs)
         try:
             nn.load_savestate()
         except FileNotFoundError:
             print(f"No savestate found for {file_path}, starting from scratch")
         return nn
-    def copy_over_nn_file(self, from_path: str, to_path: str) -> None:
-        from_file: str = os.path.join("Savestates", from_path)
-        to_file: str = os.path.join("Savestates", to_path)
+
+    def _create_nn(self, file_path: str, configs: dict = CONFIG) -> QNetwork:
+        return QNetwork(
+            learning_rate=configs["learning_rate"],
+            savestate_file_name=file_path,
+            savestate_dir=configs["savestate_dir"],
+            input_size=configs["observation_size"],
+            hidden_sizes=configs["hidden_sizes"],
+            output_size=configs["action_count"],
+            device=configs["device"],
+        )
+    def copy_over_nn_file(self, from_path: str, to_path: str, savestate_dir: str) -> None:
+        from_file: str = os.path.join(savestate_dir, from_path)
+        to_file: str = os.path.join(savestate_dir, to_path)
         shutil.copyfile(from_file, to_file)

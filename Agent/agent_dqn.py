@@ -3,38 +3,38 @@ from __future__ import annotations
 import numpy as np
 import torch as T
 import torch.nn.functional as F
-import torch.optim as optim
 
-from Neuralnetwork_Stuff.normal_q_learning import QNetwork
+from Agent.agent import Agent
+from Agent.normal_q_learning import QNetwork
 
-class Agent():
-    def __init__(self,nn:QNetwork,target_nn:QNetwork | None = None) -> None:
+
+class AgentDQN(Agent):
+    def __init__(
+        self,
+        nn: QNetwork,
+        target_nn: QNetwork | None = None,
+        loss: str = "mse",
+        gradient_clip_norm: float | None = None,
+    ) -> None:
         self.nn: QNetwork = nn
         self.target_nn: QNetwork | None = target_nn
+        self.loss_name: str = loss
+        self.gradient_clip_norm: float | None = gradient_clip_norm
 
     def sync_target(self) -> None:
         if self.target_nn is not None:
             self.target_nn.load_state_dict(self.nn.state_dict())
 
-
-
-
-
-
-
-
-    def select_action(self,batch: list[tuple[np.ndarray, list[int]]],epsilon: float)->list[int]:
+    def select_action(self, batch: list[tuple[np.ndarray, list[int]]], epsilon: float) -> list[int]:
         """batch: (state, legal_actions) pro Sample."""
         if not batch:
             raise ValueError("Empty batch")
 
         states = T.stack([T.as_tensor(sample[0], dtype=T.float32) for sample in batch])
-        q_values = self.nn.forward(states)
-        masks = self.build_action_masks(
+        q_values = self.mask_actions(
+            self.nn.forward(states),
             [sample[1] for sample in batch],
-            q_values.shape[1], q_values.device,
         )
-        q_values = q_values.masked_fill(~masks, float("-inf"))
         greedy_actions = q_values.argmax(dim=1)
 
         selected_actions: list[int] = []
@@ -45,71 +45,78 @@ class Agent():
                 selected_actions.append(int(greedy_actions[row]))
         return selected_actions
 
-
-    def compute_loss(self,batched_episode_state: list[tuple])->T.Tensor:
-        """batched_episode_state: (state, action, legal_actions, next_state, next_legal_actions, return_, discount, done)."""
-        if not batched_episode_state:
+    def compute_loss(self, batch: list[tuple]) -> T.Tensor:
+        """batch: (state, action, legal_actions, next_state, next_legal_actions, reward, discount, done)."""
+        if not batch:
             raise ValueError("Empty batch")
 
         states = T.stack([
-            T.as_tensor(episode_state[0], dtype=T.float32)
-            for episode_state in batched_episode_state
+            T.as_tensor(sample[0], dtype=T.float32)
+            for sample in batch
         ])
         zero_state = T.zeros_like(states[0])
         next_states = T.stack([
-            T.as_tensor(episode_state[3], dtype=T.float32)
-            if episode_state[3] is not None else zero_state
-            for episode_state in batched_episode_state
+            T.as_tensor(sample[3], dtype=T.float32)
+            if sample[3] is not None else zero_state
+            for sample in batch
         ])
 
         q_values = self.nn.forward(states)
         device = q_values.device
         actions = T.as_tensor(
-            [int(episode_state[1]) for episode_state in batched_episode_state],
+            [int(sample[1]) for sample in batch],
             dtype=T.long, device=device,
         )
         q_values_action = q_values[T.arange(q_values.shape[0], device=device), actions]
 
         target_network: QNetwork = self.target_nn if self.target_nn is not None else self.nn
         with T.no_grad():
-            next_qvalues = target_network.forward(next_states)
             next_masks = self.build_action_masks(
-                [episode_state[4] for episode_state in batched_episode_state],
+                [sample[4] for sample in batch],
                 q_values.shape[1], device,
             )
+            next_qvalues = target_network.forward(next_states)
             next_qvalues = next_qvalues.masked_fill(~next_masks, float("-inf"))
             max_next_q = next_qvalues.max(dim=1).values
             max_next_q = T.where(next_masks.any(dim=1), max_next_q, T.zeros_like(max_next_q))
 
-        returns = T.as_tensor(
-            [float(episode_state[5]) for episode_state in batched_episode_state],
+        rewards = T.as_tensor(
+            [float(sample[5]) for sample in batch],
             dtype=q_values.dtype, device=device,
         )
         discounts = T.as_tensor(
-            [float(episode_state[6]) for episode_state in batched_episode_state],
+            [float(sample[6]) for sample in batch],
             dtype=q_values.dtype, device=device,
         )
         dones = T.as_tensor(
-            [bool(episode_state[7]) for episode_state in batched_episode_state],
+            [bool(sample[7]) for sample in batch],
             dtype=T.bool, device=device,
         )
 
-        target_values = T.where(dones, returns, returns + discounts * max_next_q)
+        target_values = T.where(dones, rewards, rewards + discounts * max_next_q)
+        if self.loss_name in ("smooth_l1", "huber"):
+            return F.smooth_l1_loss(q_values_action, target_values)
         return F.mse_loss(q_values_action, target_values)
 
+    def update_network(self, loss: T.Tensor) -> None:
+        self.nn.optimizer.zero_grad()
+        loss.backward()
+        if self.gradient_clip_norm is not None:
+            T.nn.utils.clip_grad_norm_(self.nn.parameters(), self.gradient_clip_norm)
+        self.nn.optimizer.step()
 
+    def train_one_turn(self, batch: list[tuple]) -> float:
+        loss: T.Tensor = self.compute_loss(batch)
+        self.update_network(loss)
+        return float(loss.item())
 
-
-    @staticmethod
-    def update_network(optimizer: optim.Optimizer, loss_batch: T.Tensor)->None:
-        optimizer.zero_grad()
-        loss_batch.backward()
-        optimizer.step()
-
-    def train_one_turn(self, batch_episode_state: list[tuple]) -> float:
-        loss: T.Tensor = self.compute_loss(batch_episode_state)
-        self.update_network(self.nn.optimizer, loss)
-        return loss.item()
+    def mask_actions(self, q_values: T.Tensor, legal_actions_per_sample: list[list[int]]) -> T.Tensor:
+        masks = self.build_action_masks(
+            legal_actions_per_sample,
+            q_values.shape[1],
+            q_values.device,
+        )
+        return q_values.masked_fill(~masks, float("-inf"))
 
     def build_action_masks(self, legal_actions_per_sample: list, action_count: int, device: T.device) -> T.Tensor:
         rows: list[int] = []
@@ -125,3 +132,9 @@ class Agent():
             mask_columns = T.as_tensor(columns, dtype=T.long, device=device)
             masks[mask_rows, mask_columns] = True
         return masks
+
+    def save(self, path: str) -> None:
+        T.save(self.nn.state_dict(), path)
+
+    def load(self, path: str) -> None:
+        self.nn.load_state_dict(T.load(path))

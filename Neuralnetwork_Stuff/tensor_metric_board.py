@@ -39,3 +39,26 @@ class TensorMetricBoard:
 
     def close(self) -> None:
         self.writer.close()
+
+
+if __name__ == "__main__":
+    import sys
+    import webbrowser
+
+    from tensorboard import program
+
+    from Neuralnetwork_Stuff.configs import CONFIG
+
+    project_root: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    log_dir: str = os.path.join(project_root, CONFIG["tensorboard_log_dir"])
+
+    tensorboard = program.TensorBoard()
+    tensorboard.configure(argv=[sys.argv[0], "--logdir", log_dir, "--port", str(CONFIG["tensorboard_port"])])
+    url: str = tensorboard.launch()
+    print(f"TensorBoard läuft unter {url} (Beenden mit Strg+C)")
+    webbrowser.open(url)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass

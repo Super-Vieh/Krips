@@ -230,7 +230,7 @@ class Game:
         self.last_player_pile_lengths = current_len
 
     def stalemate(self):
-        if self.stalemate_counter >=100:
+        if self.stalemate_counter >=100 and( self.current_player.opponent.player_reserve or  self.current_player.player_reserve):
             if not self.current_player.player_reserve and self.current_player.opponent.player_reserve:
                 self.current_player.set_won(True)
             elif self.current_player.player_reserve and not self.current_player.opponent.player_reserve:

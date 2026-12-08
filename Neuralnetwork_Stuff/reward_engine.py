@@ -4,10 +4,27 @@ from Klassen import Game
 #print_bot, print_sidesplus, print_top
 from .game_engine_encoder import GameEngineEncoder
 from .recorder import Recorder
+DEFAULT_REWARD_CONFIG: dict = {
+    "no_change_penalty": 0.5,
+    "back_and_forth_penalty": 0.5,
+    "card_to_middle_reward": 0.3,
+    "card_player_to_board_reward": 0.1,
+    "end_move_reward": 0.1,
+    "new_space_reward": 0.015,
+    "terminal_win": 10.0,
+    "terminal_draw": -1.0,
+}
+
+
 class RewardEngine():
 
     @staticmethod
-    def reward(game:Game,recorder:Recorder) -> float:
+    def _config(config: dict | None) -> dict:
+        return {**DEFAULT_REWARD_CONFIG, **(config or {})}
+
+    @staticmethod
+    def reward(game:Game,recorder:Recorder, config: dict | None = None) -> float:
+        weights: dict = RewardEngine._config(config)
         reward: float = 0
         #[0] and [1] if current state are list with the cards of player1 and player2
         #[2] and [3] are the lists of the playing field 3 is the list with the sidelists and 4 is the list with the centerlists
@@ -18,12 +35,13 @@ class RewardEngine():
         previous_state: np.ndarray | None = recorder.all_states[-2]
         before_previous_state: np.ndarray | None = recorder.all_states[-3]
 
-        if not RewardEngine.did_an_action_do_something(previous_state, current_state):reward-=5#; print("action did something")
-        if RewardEngine.punish_back_and_forth(before_previous_state, current_state): reward-=5#; print("back and forth punished")
-        if RewardEngine.put_card_in_the_middel(previous_state, current_state): reward+=3 #; print("card in the middel")
-        if RewardEngine.card_fromplayer_toboard(game,previous_state, current_state): reward+=10 #; print("card from player to board")
-        if RewardEngine.did_end_move(game,previous_state, current_state): reward=1#; print("did end move")
-        if RewardEngine.count_additional_spaces(previous_state, current_state): reward += RewardEngine.count_additional_spaces(previous_state, current_state)*0.15#;print("created space")
+        if not RewardEngine.did_an_action_do_something(previous_state, current_state): reward -= weights["no_change_penalty"]
+        if RewardEngine.punish_back_and_forth(before_previous_state, current_state): reward -= weights["back_and_forth_penalty"]
+        if RewardEngine.put_card_in_the_middel(previous_state, current_state): reward += weights["card_to_middle_reward"]
+        if RewardEngine.card_fromplayer_toboard(game,previous_state, current_state): reward += weights["card_player_to_board_reward"]
+        if RewardEngine.did_end_move(game,previous_state, current_state): reward = weights["end_move_reward"]
+        additional_spaces: int = RewardEngine.count_additional_spaces(previous_state, current_state)
+        reward += additional_spaces * weights["new_space_reward"]
         #print(f"the reward is {reward}")
         #if reward> 0:
         #    print_top(game)
@@ -31,12 +49,22 @@ class RewardEngine():
         #    print_bot(game)
         return reward
     @staticmethod
-    def terminal_reward(game: Game, player_number: int) -> float:
+    def terminal_reward(game: Game, player_number: int, config: dict | None = None) -> float:
+        weights: dict = RewardEngine._config(config)
+        terminal_win: float = weights["terminal_win"]
         if game.player1.won:
-            return 100.0 if player_number == 1 else -100.0
+            return terminal_win if player_number == 1 else -terminal_win
         if game.player2.won:
-            return 100.0 if player_number == 2 else -100.0
-        return 0.0
+            return terminal_win if player_number == 2 else -terminal_win
+        return weights["terminal_draw"]
+
+    @staticmethod
+    def terminal_outcome(game: Game, player_number: int) -> str:
+        if game.player1.won:
+            return "win" if player_number == 1 else "loss"
+        if game.player2.won:
+            return "win" if player_number == 2 else "loss"
+        return "draw"
     #first only this function to test if the nn can atleast do leagal moves
     @staticmethod
     def did_an_action_do_something(previous_state:np.ndarray, current_state:np.ndarray)->bool:
