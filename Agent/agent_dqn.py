@@ -75,11 +75,9 @@ class AgentDQN(Agent):
                 [sample[4] for sample in batch],
                 q_values.shape[1], device,
             )
-            online_next = self.nn.forward(next_states).masked_fill(~next_masks, float("-inf"))
-            next_actions = online_next.argmax(dim=1, keepdim=True)
-
-            target_next = target_network.forward(next_states).masked_fill(~next_masks, float("-inf"))
-            max_next_q = target_next.gather(1, next_actions).squeeze(1)
+            next_qvalues = target_network.forward(next_states)
+            next_qvalues = next_qvalues.masked_fill(~next_masks, float("-inf"))
+            max_next_q = next_qvalues.max(dim=1).values
             max_next_q = T.where(next_masks.any(dim=1), max_next_q, T.zeros_like(max_next_q))
 
         rewards = T.as_tensor(
