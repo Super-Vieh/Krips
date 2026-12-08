@@ -17,9 +17,9 @@ class KripsEnv(gymnasium.Env):
 
     def __init__(
         self,
+        reward_config: dict,
         action_count: int = 184,
         observation_size: int = 1176,
-        reward_config: dict | None = None,
         max_episode_steps: int | None = None,
     ):
         super().__init__()
@@ -27,7 +27,7 @@ class KripsEnv(gymnasium.Env):
         self.game_seed: int | None = None
         self.recorder: Recorder | None = None
         self.action_move_converter: ActionMoveConverter = ActionMoveConverter()
-        self.reward_config: dict | None = reward_config
+        self.reward_config: dict = reward_config
         self.max_episode_steps: int | None = max_episode_steps
         self.action_space: spaces.Discrete = spaces.Discrete(action_count)
         self.observation_space: spaces.MultiBinary = spaces.MultiBinary(observation_size)

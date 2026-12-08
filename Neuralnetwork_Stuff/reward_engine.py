@@ -4,27 +4,11 @@ from Klassen import Game
 #print_bot, print_sidesplus, print_top
 from .game_engine_encoder import GameEngineEncoder
 from .recorder import Recorder
-DEFAULT_REWARD_CONFIG: dict = {
-    "no_change_penalty": 0.5,
-    "back_and_forth_penalty": 0.5,
-    "card_to_middle_reward": 0.3,
-    "card_player_to_board_reward": 0.1,
-    "end_move_reward": 0.1,
-    "new_space_reward": 0.015,
-    "terminal_win": 10.0,
-    "terminal_draw": -1.0,
-}
-
-
 class RewardEngine():
 
     @staticmethod
-    def _config(config: dict | None) -> dict:
-        return {**DEFAULT_REWARD_CONFIG, **(config or {})}
-
-    @staticmethod
-    def reward(game:Game,recorder:Recorder, config: dict | None = None) -> float:
-        weights: dict = RewardEngine._config(config)
+    def reward(game:Game,recorder:Recorder, config: dict) -> float:
+        weights: dict = config
         reward: float = 0
         #[0] and [1] if current state are list with the cards of player1 and player2
         #[2] and [3] are the lists of the playing field 3 is the list with the sidelists and 4 is the list with the centerlists
@@ -49,14 +33,13 @@ class RewardEngine():
         #    print_bot(game)
         return reward
     @staticmethod
-    def terminal_reward(game: Game, player_number: int, config: dict | None = None) -> float:
-        weights: dict = RewardEngine._config(config)
-        terminal_win: float = weights["terminal_win"]
+    def terminal_reward(game: Game, player_number: int, config: dict) -> float:
+        terminal_win: float = config["terminal_win"]
         if game.player1.won:
             return terminal_win if player_number == 1 else -terminal_win
         if game.player2.won:
             return terminal_win if player_number == 2 else -terminal_win
-        return weights["terminal_draw"]
+        return config["terminal_draw"]
 
     @staticmethod
     def terminal_outcome(game: Game, player_number: int) -> str:
