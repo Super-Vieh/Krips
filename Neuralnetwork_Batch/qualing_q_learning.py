@@ -93,7 +93,14 @@ class DualingQNetwork(nn.Module):
         return target
 
     def save_savestate(self) -> None:
-        T.save(self.state_dict(), self.savestate_file)
+        state = {key: value.detach().cpu() for key, value in self.state_dict().items()}
+        temporary_file = self.savestate_file + ".tmp"
+        try:
+            T.save(state, temporary_file)
+            os.replace(temporary_file, self.savestate_file)
+        finally:
+            if os.path.exists(temporary_file):
+                os.remove(temporary_file)
 
     def load_savestate(self, map_location=None) -> None:
         self.load_state_dict(T.load(self.savestate_file, map_location=map_location))
