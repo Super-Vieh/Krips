@@ -1,3 +1,5 @@
+from collections import deque
+
 import numpy as np
 import torch as T
 
@@ -18,24 +20,33 @@ class AgentTrainer:
         seed: int = 0,
         updates_per_round: int = 1,
         log_to_tensorboard: bool = True,
+        n_steps: int = 3,
+        target_update_every: int = 500,
     ) -> None:
+        if n_steps < 1:
+            raise ValueError("n_steps must be >= 1")
+        if target_update_every < 1:
+            raise ValueError("target_update_every must be >= 1")
         self.batch_size: int = batch_size
         self.buffer_capacity: int = buffer_capacity
         self.n_envs: int = n_envs
         self.seed: int = seed
         self.updates_per_round: int = updates_per_round
         self.log_to_tensorboard: bool = log_to_tensorboard
+        self.n_steps: int = n_steps
         self.agent1: Agent = Agent(
             DualingQNetwork(0.001, "BatchAgent1.txt"),
             Storage(buffer_capacity),
             player_number=1,
             seed=seed,
+            target_update_every=target_update_every,
         )
         self.agent2: Agent = Agent(
             DualingQNetwork(0.001, "BatchAgent2.txt"),
             Storage(buffer_capacity),
             player_number=2,
             seed=seed + 1,
+            target_update_every=target_update_every,
         )
         self.reward_engine: RewardEngine = RewardEngine()
         self.tensorboard: TensorMetricBoard | None = None
@@ -49,8 +60,10 @@ class AgentTrainer:
     ) -> None:
         self.agent1.nn = DualingQNetwork(learning_rate, file_path1)
         self.agent1.nn.load_savestate()
+        self.agent1.rebuild_target()
         self.agent2.nn = DualingQNetwork(learning_rate, file_path2)
         self.agent2.nn.load_savestate()
+        self.agent2.rebuild_target()
 
     def train_agents(
         self,
@@ -63,12 +76,25 @@ class AgentTrainer:
         n_envs: int | None = None,
         opponent=None,
         updates_per_round: int | None = None,
+        n_steps: int | None = None,
+        target_update_every: int | None = None,
     ) -> None:
         if n_envs is not None and n_envs != self.n_envs:
             self.n_envs = n_envs
             self.pool = GamePool(n_envs, self.seed)
         if updates_per_round is not None:
             self.updates_per_round = updates_per_round
+        if n_steps is not None:
+            if n_steps < 1:
+                raise ValueError("n_steps must be >= 1")
+            self.n_steps = n_steps
+        if target_update_every is not None:
+            if target_update_every < 1:
+                raise ValueError("target_update_every must be >= 1")
+            self.agent1.target_update_every = target_update_every
+            self.agent2.target_update_every = target_update_every
+            self.agent1._train_steps = 0
+            self.agent2._train_steps = 0
 
         epsilon = start_epsilon
         global_step = 0
@@ -124,6 +150,8 @@ class AgentTrainer:
             "epsilon": epsilon,
         }
         history: list[T.Tensor] = []
+        queues_a1: dict[int, deque] = {}
+        queues_a2: dict[int, deque] = {}
         rounds = 0
 
         for _ in range(steps):
@@ -204,51 +232,76 @@ class AgentTrainer:
             made = len(idx1) + len(idx2)
             changed = (next_states != states).any(dim=1)
             valid = int(changed[idx1 + idx2].sum()) if made else 0
-            dones = T.from_numpy(terminated.astype(np.float32))
+
+            emitted_a1: list[tuple] = []
+            emitted_a2: list[tuple] = []
+
+            for index in idx1:
+                queues_a1.setdefault(index, deque()).append(
+                    (
+                        states[index].detach().cpu(),
+                        indices[index],
+                        float(rewards[index]),
+                        next_states[index].detach().cpu(),
+                    )
+                )
+            if idx2 and opponent is None:
+                for index in idx2:
+                    queues_a2.setdefault(index, deque()).append(
+                        (
+                            states[index].detach().cpu(),
+                            indices[index],
+                            float(rewards[index]),
+                            next_states[index].detach().cpu(),
+                        )
+                    )
+
+            for index in idx1:
+                queue = queues_a1[index]
+                if not terminated[index] and len(queue) == self.n_steps:
+                    self._emit_oldest(
+                        queue, self.n_steps, discount_factor, emitted_a1, False
+                    )
+            if idx2 and opponent is None:
+                for index in idx2:
+                    queue = queues_a2[index]
+                    if not terminated[index] and len(queue) == self.n_steps:
+                        self._emit_oldest(
+                            queue, self.n_steps, discount_factor, emitted_a2, False
+                        )
+
+            for index in np.flatnonzero(terminated):
+                queue = queues_a1.pop(int(index), None)
+                if queue:
+                    self._flush(queue, discount_factor, emitted_a1, True)
+                queue = queues_a2.pop(int(index), None)
+                if queue:
+                    self._flush(queue, discount_factor, emitted_a2, True)
+
+            if emitted_a1:
+                self._store_emitted(self.agent1.storage, emitted_a1)
+            if emitted_a2:
+                self._store_emitted(self.agent2.storage, emitted_a2)
 
             if idx1:
                 idx_tensor = T.tensor(idx1, dtype=T.long)
-                actions_tensor = T.tensor(
-                    [indices[index] for index in idx1], dtype=T.long
-                )
-                self.agent1.storage.add_transitions(
-                    states[idx_tensor],
-                    actions_tensor,
-                    rewards[idx_tensor],
-                    next_states[idx_tensor],
-                    dones[idx_tensor],
-                )
                 stats["reward_a1"].append(float(rewards[idx_tensor].mean()))
 
             if idx2 and opponent is None:
                 idx_tensor = T.tensor(idx2, dtype=T.long)
-                actions_tensor = T.tensor(
-                    [indices[index] for index in idx2], dtype=T.long
-                )
-                self.agent2.storage.add_transitions(
-                    states[idx_tensor],
-                    actions_tensor,
-                    rewards[idx_tensor],
-                    next_states[idx_tensor],
-                    dones[idx_tensor],
-                )
                 stats["reward_a2"].append(float(rewards[idx_tensor].mean()))
 
             losses1: list[float] = []
             losses2: list[float] = []
             for _ in range(self.updates_per_round):
                 if len(self.agent1.storage) >= self.batch_size:
-                    losses1.append(
-                        self.agent1.train_step(self.batch_size, discount_factor)
-                    )
+                    losses1.append(self.agent1.train_step(self.batch_size))
                 if (
                     idx2
                     and opponent is None
                     and len(self.agent2.storage) >= self.batch_size
                 ):
-                    losses2.append(
-                        self.agent2.train_step(self.batch_size, discount_factor)
-                    )
+                    losses2.append(self.agent2.train_step(self.batch_size))
 
             loss1: float | None = (
                 float(np.mean(losses1)) if losses1 else None
@@ -298,6 +351,47 @@ class AgentTrainer:
         stats["rounds"] = rounds
         stats["epsilon"] = epsilon
         return stats
+
+    @staticmethod
+    def _nstep_return(queue: deque, m: int, gamma: float) -> tuple[float, float]:
+        reward = sum((gamma ** k) * queue[k][2] for k in range(m))
+        return reward, gamma ** m
+
+    @classmethod
+    def _emit_oldest(
+        cls,
+        queue: deque,
+        m: int,
+        gamma: float,
+        emitted: list[tuple],
+        done: bool,
+    ) -> None:
+        reward, discount = cls._nstep_return(queue, m, gamma)
+        state, action, _, _ = queue[0]
+        emitted.append((state, action, reward, queue[m - 1][3], done, discount))
+        queue.popleft()
+
+    @classmethod
+    def _flush(
+        cls,
+        queue: deque,
+        gamma: float,
+        emitted: list[tuple],
+        done: bool,
+    ) -> None:
+        while queue:
+            cls._emit_oldest(queue, len(queue), gamma, emitted, done)
+
+    @staticmethod
+    def _store_emitted(storage: Storage, emitted: list[tuple]) -> None:
+        storage.add_transitions(
+            T.stack([row[0] for row in emitted]),
+            T.tensor([row[1] for row in emitted], dtype=T.long),
+            T.tensor([row[2] for row in emitted], dtype=T.float32),
+            T.stack([row[3] for row in emitted]),
+            T.tensor([row[4] for row in emitted], dtype=T.float32),
+            T.tensor([row[5] for row in emitted], dtype=T.float32),
+        )
 
     def _aggregate(self, episodes: list[dict]) -> dict:
         metrics: dict[str, float] = {}

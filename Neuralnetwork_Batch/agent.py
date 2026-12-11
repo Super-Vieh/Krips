@@ -26,11 +26,25 @@ class Agent:
         storage: Storage | None = None,
         player_number: int = 1,
         seed: int = 0,
+        target_update_every: int = 500,
     ) -> None:
+        if target_update_every < 1:
+            raise ValueError("target_update_every must be >= 1")
         self.nn: DualingQNetwork = nn
         self.storage: Storage = storage if storage is not None else Storage()
         self.player_number: int = player_number
         self.rng: np.random.Generator = np.random.default_rng(seed)
+        self.target_update_every: int = target_update_every
+        self.target_nn: DualingQNetwork = nn.copy_for_target()
+        self._train_steps: int = 0
+
+    def rebuild_target(self) -> None:
+        self.target_nn = self.nn.copy_for_target()
+        self._train_steps = 0
+
+    def sync_target(self) -> None:
+        self.target_nn.load_state_dict(self.nn.state_dict())
+        self.target_nn.to(self.nn.device)
 
     def act(self, game, epsilon: float = 0.0) -> Move:
         return self.act_batch([game], epsilon)[0]
@@ -104,23 +118,28 @@ class Agent:
         rewards: T.Tensor,
         next_states: T.Tensor,
         dones: T.Tensor,
-        discount_factor: float = 0.99,
+        discounts: T.Tensor,
     ) -> T.Tensor:
-        actions = actions.to(self.nn.device)
-        rewards = rewards.to(self.nn.device)
-        dones = dones.to(self.nn.device)
+        device = self.nn.device
+        actions = actions.to(device)
+        rewards = rewards.to(device)
+        dones = dones.to(device)
+        discounts = discounts.to(device)
 
         q_values = self.nn.q_values(states).reshape(actions.shape[0], -1)
         predicted = q_values.gather(1, actions.unsqueeze(1)).squeeze(1)
 
         with T.no_grad():
-            next_q = self.nn.q_values(next_states).reshape(actions.shape[0], -1)
-            next_max = next_q.max(dim=1).values
-            target = rewards + discount_factor * next_max * (1.0 - dones)
+            online_next = self.nn.q_values(next_states).reshape(actions.shape[0], -1)
+            online_next[:, 0] = T.finfo(online_next.dtype).min
+            next_actions = online_next.argmax(dim=1)
+            target_next = self.target_nn.q_values(next_states).reshape(actions.shape[0], -1)
+            next_value = target_next.gather(1, next_actions.unsqueeze(1)).squeeze(1)
+            target = rewards + discounts * next_value * (1.0 - dones)
 
         return F.mse_loss(predicted, target)
 
-    def train_step(self, batch_size: int, discount_factor: float = 0.99) -> float:
+    def train_step(self, batch_size: int) -> float:
         batch = self.storage.sample_transitions(batch_size)
         loss = self.compute_loss(
             batch["states"],
@@ -128,9 +147,12 @@ class Agent:
             batch["rewards"],
             batch["next_states"],
             batch["dones"],
-            discount_factor,
+            batch["discounts"],
         )
         self.nn.optimizer.zero_grad()
         loss.backward()
         self.nn.optimizer.step()
+        self._train_steps += 1
+        if self._train_steps % self.target_update_every == 0:
+            self.sync_target()
         return float(loss.item())

@@ -15,7 +15,12 @@ def select_device() -> T.device:
 
 
 class DualingQNetwork(nn.Module):
-    def __init__(self, learning_rate: float, savestate_file_name: str) -> None:
+    def __init__(
+        self,
+        learning_rate: float,
+        savestate_file_name: str,
+        build_optimizer: bool = True,
+    ) -> None:
         super().__init__()
         self.savestate_dir: str = "Savestates"
         self.savestate_file: str = os.path.join(self.savestate_dir, savestate_file_name)
@@ -30,7 +35,11 @@ class DualingQNetwork(nn.Module):
         self.advantageOutput1: nn.Linear = nn.Linear(256, 12)
         self.advantageOutput2: nn.Linear = nn.Linear(268, 21)
 
-        self.optimizer: optim.Adam = optim.Adam(self.parameters(), lr=self.learning_rate)
+        self.optimizer: optim.Adam | None = (
+            optim.Adam(self.parameters(), lr=self.learning_rate)
+            if build_optimizer
+            else None
+        )
         self.loss: nn.MSELoss = nn.MSELoss()
         self.device: T.device = select_device()
         self.to(self.device)
@@ -70,6 +79,18 @@ class DualingQNetwork(nn.Module):
     def q_values(self, states: T.Tensor) -> T.Tensor:
         value, advantage1, advantage2 = self.forward(states)
         return self.combine_value_advantage(value, advantage1, advantage2)
+
+    def copy_for_target(self) -> "DualingQNetwork":
+        target = DualingQNetwork(
+            self.learning_rate,
+            "target_" + os.path.basename(self.savestate_file),
+            build_optimizer=False,
+        )
+        target.load_state_dict(self.state_dict())
+        target.to(self.device)
+        target.requires_grad_(False)
+        target.eval()
+        return target
 
     def save_savestate(self) -> None:
         T.save(self.state_dict(), self.savestate_file)

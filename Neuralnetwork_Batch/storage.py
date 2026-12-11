@@ -26,6 +26,7 @@ class Storage:
         rewards: T.Tensor,
         next_states: T.Tensor,
         dones: T.Tensor,
+        discounts: T.Tensor,
     ) -> None:
         for i in range(states.shape[0]):
             transition = (
@@ -34,6 +35,7 @@ class Storage:
                 float(rewards[i]),
                 next_states[i].detach().cpu().float(),
                 bool(dones[i]),
+                float(discounts[i]),
             )
             if len(self.transitions) < self.capacity:
                 self.transitions.append(transition)
@@ -50,12 +52,14 @@ class Storage:
         rewards = T.tensor([row[2] for row in batch], dtype=T.float32)
         next_states = T.stack([row[3] for row in batch])
         dones = T.tensor([row[4] for row in batch], dtype=T.float32)
+        discounts = T.tensor([row[5] for row in batch], dtype=T.float32)
         return {
             "states": states,
             "actions": actions,
             "rewards": rewards,
             "next_states": next_states,
             "dones": dones,
+            "discounts": discounts,
         }
 
     def __len__(self) -> int:
