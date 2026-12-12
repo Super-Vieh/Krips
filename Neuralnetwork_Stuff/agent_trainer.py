@@ -9,7 +9,7 @@ from Agent.normal_q_learning import QNetwork
 from Neuralnetwork_Stuff import TensorMetricBoard,Episode,HistoryBuffer
 from Gymnasium import KripsEnv,RandomBot
 
-from Neuralnetwork_Stuff.episode_service import EpisodeService
+from Transitions.episode_service import EpisodeService
 from Neuralnetwork_Stuff.configs import CONFIG
 
 

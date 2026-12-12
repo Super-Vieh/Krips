@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from .episode import Episode
+from Transitions.episode import Episode
 
 
 class HistoryBuffer:

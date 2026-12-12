@@ -8,9 +8,9 @@ import numpy as np
 
 from Klassen import Game
 
-from .episode import Episode
+from Transitions.episode import Episode
 from .history_buffer import HistoryBuffer
-from .reward_engine import RewardEngine
+from Neuralnetwork_Stuff.reward_engine import RewardEngine
 
 
 class EpisodeService:
