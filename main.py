@@ -1,12 +1,10 @@
 import time
-from idlelib.history import History
 
 from Gymnasium import KripsEnv, RandomBot,LeakyRuleBasedBot
 import random
-from Neuralnetwork_Stuff import DualingQNetwork, Recorder
 from Neuralnetwork_Stuff.agent_trainer import AgentTrainer
-from Neuralnetwork_Stuff import HistoryBuffer
 from Neuralnetwork_Stuff.configs import CONFIG
+from Transitions.history_buffer import HistoryBuffer
 
 def main() -> None:
 

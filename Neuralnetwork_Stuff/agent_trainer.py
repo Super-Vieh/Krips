@@ -6,10 +6,12 @@ from Klassen import Game
 from Agent.agent_dqn import AgentDQN
 from Agent.agent_double_dqn import AgentDoubleDQN
 from Agent.normal_q_learning import QNetwork
-from Neuralnetwork_Stuff import TensorMetricBoard,Episode,HistoryBuffer
+from Neuralnetwork_Stuff import TensorMetricBoard
 from Gymnasium import KripsEnv,RandomBot
 
+from Transitions.episode import Episode
 from Transitions.episode_service import EpisodeService
+from Transitions.history_buffer import HistoryBuffer
 from Neuralnetwork_Stuff.configs import CONFIG
 
 
