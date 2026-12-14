@@ -20,24 +20,29 @@ def main() -> None:
         collection_start = time.perf_counter()
         history_buffer = agent_trainer.run_agent_batched(round_config)
         collection_end = time.perf_counter()
-        agent_episodes = [
-            episode for episode in history_buffer.history[previous_episodes:]
-            if episode.player_number == 1
-        ]
-        if agent_episodes:
-            mean_length = sum(episode.get_episode_length() for episode in agent_episodes) / len(agent_episodes)
-            mean_reward = sum(episode.get_total_rewards() for episode in agent_episodes) / len(agent_episodes)
-            wins = sum(1 for episode in agent_episodes if episode.terminal_outcome == "win")
-            losses = sum(1 for episode in agent_episodes if episode.terminal_outcome == "loss")
-            draws = sum(1 for episode in agent_episodes if episode.terminal_outcome == "draw")
+        new_episodes = history_buffer.history[previous_episodes:]
+        if new_episodes:
+            mean_length = sum(
+                1 for episode in new_episodes
+                for state in episode.state_history
+                if state.player_number == 1
+            ) / len(new_episodes)
+            mean_reward = sum(
+                sum(state.reward for state in episode.state_history if state.player_number == 1)
+                for episode in new_episodes
+            ) / len(new_episodes)
+            outcomes = [episode.terminal_outcomes[1] for episode in new_episodes]
+            wins = sum(1 for outcome in outcomes if outcome == "win")
+            losses = sum(1 for outcome in outcomes if outcome == "loss")
+            draws = sum(1 for outcome in outcomes if outcome == "draw")
             agent_trainer.tensorboard.log_games(
                 round_index, mean_length, mean_reward,
-                wins / len(agent_episodes), losses / len(agent_episodes),
-                draws / len(agent_episodes),
+                wins / len(new_episodes), losses / len(new_episodes),
+                draws / len(new_episodes),
             )
         history_buffer.trim()
         training_start = time.perf_counter()
-        mean_loss = agent_trainer.train_agent(round_config, len(agent_episodes))
+        mean_loss = agent_trainer.train_agent(round_config, len(new_episodes))
         training_end = time.perf_counter()
         if mean_loss is not None:
             agent_trainer.tensorboard.log_round(

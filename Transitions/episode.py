@@ -1,129 +1,179 @@
+from collections.abc import Iterator
 
 import numpy as np
-
+from .transition import Transition
+from .state import State
 
 class Episode:
-    VALID_TERMINAL_OUTCOMES: frozenset[str] = frozenset({"win", "loss", "draw", "truncated"})
-
-    player_number: int
-    episode_id: int
-    seed: int
-
-    def __init__(self, player_number: int, episode_number: int, seed: int):
-        self.player_number: int = player_number
+    def __init__(self,episode_number:int,seed:int,):
+        self.transition_history :list[Transition] = []
+        self.state_history:list[State]=[]
         self.episode_id = episode_number
-        self.move_numbers: list[int] = []
         self.seed = seed
-        self.states: list[np.ndarray] = []
-        self.actions: list[int] = []
-        self.legal_actions: list[list[int]] = []
-        self.off_turn: list[bool] = []
-        self.terminated: list[bool] = []
-        self.rewards: list[float] = []
-        self.terminal_reward: float = 0.0
-        self.terminal_outcome: str | None = None
+        self.terminal_outcomes: dict[int, str] = {}
         self._finalized: bool = False
 
-    @property
-    def is_finalized(self) -> bool:
-        return self._finalized
-
-    def add_new_step(
-        self,
-        state: np.ndarray,
-        action: int,
-        legal_action: list[int],
-        off_turn: bool,
-        terminated: bool,
-        reward: float,
-        move_number: int,
-    ) -> None:
+    def add_new_state(self,state: np.ndarray,
+                    action: int,
+                    legal_actions: list[int],
+                    actor: int,
+                    off_turn: bool,
+                    reward: float,
+                    terminated: bool,
+                    truncated: bool,
+                    move_number: int):
         if self._finalized:
             raise RuntimeError(f"Episode {self.episode_id} is finalized; no further steps allowed")
-        if any(v is None for v in (state, action, legal_action, off_turn, terminated, reward, move_number)):
+        if any(value is None for value in (
+            state, action, legal_actions, actor, off_turn,
+            reward, terminated, truncated, move_number,
+        )):
             raise ValueError("Step has Null Values")
-        self.states.append(state)
-        self.actions.append(action)
-        self.legal_actions.append(legal_action)
-        self.off_turn.append(off_turn)
-        self.terminated.append(terminated)
-        self.rewards.append(reward)
-        self.move_numbers.append(move_number)
-        self._check_parallel_lengths()
-
-    def get_episode_length(self) -> int:
-        return len(self.states)
-
-    def get_history_to_index(self, index: int) -> tuple:
-        if not 0 <= index < len(self.states):
-            raise ValueError(f"index {index} out of range 0..{len(self.states) - 1}")
-        return (
-            self.states[0:index + 1],
-            self.actions[0:index + 1],
-            self.legal_actions[0:index + 1],
-            self.off_turn[0:index + 1],
-            self.terminated[0:index + 1],
-            self.rewards[0:index + 1],
+        if actor not in (1, 2):
+            raise ValueError(f"Unknown actor {actor!r}; expected 1 or 2")
+        if action not in legal_actions:
+            raise ValueError(f"Action {action} is not in legal actions")
+        if self.state_history and move_number <= self.state_history[-1].move_number:
+            raise ValueError("move_number must be strictly increasing")
+        self.state_history.append(
+            State(
+                state=state,
+                action=action,
+                legal_actions=legal_actions,
+                reward=reward,
+                done=terminated or truncated,
+                terminated=terminated,
+                truncated=truncated,
+                player_number=actor,
+                off_turn=off_turn,
+                move_number=move_number,
+            )
         )
-
-    def prepare_transition(self, index: int, gamma: float) -> tuple:
-        n: int = self.get_episode_length()
-        done: bool = self.terminated[index] or index + 1 == n
-        if done:
-            next_state = None
-            next_legal = None
-            discount: float = 0.0
-        else:
-            next_state = self.states[index + 1]
-            next_legal = self.legal_actions[index + 1]
-            discount = gamma ** (self.move_numbers[index + 1] - self.move_numbers[index])
-        reward: float = self.rewards[index]
-        if index + 1 == n:
-            reward += self.terminal_reward
-        return (
-            self.states[index],
-            self.actions[index],
-            self.legal_actions[index],
-            next_state,
-            next_legal,
-            reward,
-            discount,
-            done,
-        )
-
-    def prepare_transitions(self, gamma: float) -> list[tuple]:
-        return [self.prepare_transition(index, gamma) for index in range(self.get_episode_length())]
-
-    def finalize(self, terminal_reward: float, terminal_outcome: str) -> None:
-        """Setzt Terminal-Reward und -Outcome genau einmal.
-
-        Der Terminal-Reward bleibt ein separates Feld und wird von
-        ``prepare_transition``/``get_total_rewards`` genau einmal berücksichtigt.
-        """
+    def finalize_episode(self,player_one_outcome:str,player_two_outcome:str,terminal_win,terminal_draw,gamma):
+        # hier wird überprüft ob gewonnen verloren oder draw ist mit strings "done","terminated","truncated"
+        # dann terminal_win oder terminal_draw oder -terminal_win
+        # setz die Terminal rewards für Spieler 1 und Spieler 2 und fülle auf mit einem offturn mit  dem negativen reward des verlusstes.
         if self._finalized:
             raise RuntimeError(f"Episode {self.episode_id} is already finalized")
-        if terminal_outcome not in self.VALID_TERMINAL_OUTCOMES:
-            raise ValueError(
-                f"Unknown terminal outcome {terminal_outcome!r}; "
-                f"expected one of {sorted(self.VALID_TERMINAL_OUTCOMES)}"
-            )
-        self._check_parallel_lengths()
-        self.terminal_reward = float(terminal_reward)
-        self.terminal_outcome = terminal_outcome
-        self._finalized = True
-
-    def _check_parallel_lengths(self) -> None:
-        lengths: dict[str, int] = {
-            "states": len(self.states),
-            "actions": len(self.actions),
-            "legal_actions": len(self.legal_actions),
-            "off_turn": len(self.off_turn),
-            "terminated": len(self.terminated),
-            "rewards": len(self.rewards),
-            "move_numbers": len(self.move_numbers),
+        if not self.state_history:
+            raise ValueError(f"Episode {self.episode_id} has no states")
+        terminal_rewards = self._terminal_rewards(
+            player_one_outcome, player_two_outcome, terminal_win, terminal_draw
+        )
+        last_player = self.state_history[-1].player_number
+        other_player = 2 if last_player == 1 else 1
+        self._add_terminal_reward_to_last_state(last_player, terminal_rewards[last_player])
+        if len(self.state_history) % 2 != 0:
+            self._append_off_turn_terminal_state(other_player, terminal_rewards[other_player])
+        else:
+            self._add_terminal_reward_to_last_state(other_player, terminal_rewards[other_player])
+        self.compute_all_transitions(gamma)
+        self.terminal_outcomes = {
+            1: player_one_outcome,
+            2: player_two_outcome,
         }
-        if len(set(lengths.values())) != 1:
-            raise RuntimeError(f"Episode {self.episode_id} has inconsistent step storage: {lengths}")
+        self._finalized = True
+    def get_all_transitions(self)->list[Transition]:
+        return self.transition_history
+    def get_next_player_transition(self,player_number:int)-> Iterator[Transition]:
+        # Gedacht für den DQImplementiere jetzt get_all_transitions und get_next_player_transitionN-Agenten welcher einzelne transitions verarbeitet.
+        if player_number not in (1, 2):
+            raise ValueError(f"Unknown player_number {player_number!r}; expected 1 or 2")
+        return (transition for transition in self.transition_history if transition.player_number == player_number)
 
-    def get_total_rewards(self) -> float:
-        return sum(self.rewards) + self.terminal_reward
+    def compute_all_transitions(self,gamma):
+        self.transition_history = []
+        for index, current in enumerate(self.state_history):
+            next_state = None
+            next_legal = None
+            discount = 0.0
+            next_found = False
+            if not current.done:
+                for next_index in range(index + 1, len(self.state_history)):
+                    candidate = self.state_history[next_index]
+                    if candidate.player_number == current.player_number:
+                        next_state = candidate.state
+                        next_legal = candidate.legal_actions
+                        discount = gamma ** (candidate.move_number - current.move_number)
+                        next_found = True
+                        break
+            done = current.done or not next_found
+            terminated = current.terminated
+            truncated = current.truncated
+            if done and not (terminated or truncated) and self.state_history:
+                last_state = self.state_history[-1]
+                terminated = last_state.terminated
+                truncated = last_state.truncated
+            self.transition_history.append(
+                Transition(
+                    state=current.state,
+                    action=current.action,
+                    legal_actions=current.legal_actions,
+                    next_player_state=next_state,
+                    next_legal_player_actions=next_legal,
+                    reward=current.reward,
+                    discount=discount,
+                    done=done,
+                    terminated=terminated,
+                    truncated=truncated,
+                    player_number=current.player_number,
+                    off_turn=current.off_turn,
+                )
+            )
+
+                    # ---------- Hilfsmethoden ----------
+
+
+
+    def _terminal_rewards(self, player_one_outcome: str, player_two_outcome: str, terminal_win, terminal_draw) -> dict[int, float]:
+        valid_outcomes = {"win", "loss", "draw"}
+        if player_one_outcome not in valid_outcomes or player_two_outcome not in valid_outcomes:
+            raise ValueError("Unknown terminal outcome")
+        if not (
+            (player_one_outcome == "win" and player_two_outcome == "loss")
+            or (player_one_outcome == "loss" and player_two_outcome == "win")
+            or (player_one_outcome == "draw" and player_two_outcome == "draw")
+        ):
+            raise ValueError("Inconsistent terminal outcomes")
+        terminal_win = float(terminal_win)
+        terminal_draw = float(terminal_draw)
+        rewards = {
+            "win": terminal_win,
+            "loss": -terminal_win,
+            "draw": terminal_draw,
+        }
+        return {
+            1: rewards[player_one_outcome],
+            2: rewards[player_two_outcome],
+        }
+
+    def _add_terminal_reward_to_last_state(self, player_number: int, reward: float) -> None:
+        for index in range(len(self.state_history) - 1, -1, -1):
+            current = self.state_history[index]
+            if current.player_number == player_number:
+                self.state_history[index] = current._replace(
+                    reward=current.reward + reward,
+                    done=True,
+                )
+                return
+        raise ValueError(f"No state for player {player_number} in episode {self.episode_id}")
+
+    def _append_off_turn_terminal_state(self, player_number: int, reward: float) -> None:
+        off_turn_krips_action = 182
+        off_turn_skip_action = 183
+        off_turn_legal_actions = [off_turn_krips_action, off_turn_skip_action]
+        last_state = self.state_history[-1]
+        self.state_history.append(
+            State(
+                state=last_state.state,
+                action=off_turn_skip_action,
+                legal_actions=list(off_turn_legal_actions),
+                reward=reward,
+                done=True,
+                terminated=last_state.terminated,
+                truncated=last_state.truncated,
+                player_number=player_number,
+                off_turn=True,
+                move_number=last_state.move_number + 1,
+            )
+        )

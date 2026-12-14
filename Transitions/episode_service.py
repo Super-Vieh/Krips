@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import bisect
 import random
 from collections.abc import Iterator
 
@@ -9,6 +8,7 @@ import numpy as np
 from Klassen import Game
 
 from Transitions.episode import Episode
+from Transitions.transition import Transition
 from .history_buffer import HistoryBuffer
 from Neuralnetwork_Stuff.reward_engine import RewardEngine
 
@@ -22,37 +22,59 @@ class EpisodeService:
 
     # ---------- Episode-Lifecycle ----------
 
-    def add_new_step(
+    def add_new_state(
         self,
         episode: Episode,
         state: np.ndarray,
         action: int,
-        legal_action: list[int],
+        legal_actions: list[int],
+        actor: int,
         off_turn: bool,
-        terminated: bool,
         reward: float,
+        terminated: bool,
+        truncated: bool,
         move_number: int,
     ) -> None:
-        episode.add_new_step(
-            state, action, legal_action, off_turn, terminated, reward, move_number
+        episode.add_new_state(
+            state,
+            action,
+            legal_actions,
+            actor,
+            off_turn,
+            reward,
+            terminated,
+            truncated,
+            move_number,
         )
 
-    def finalize_pair(
+    def finalize_episode(
         self,
-        episode_player1: Episode,
-        episode_player2: Episode,
+        episode: Episode,
         game: Game,
-        reward_config: dict | None = None,
+        reward_config: dict,
+        gamma: float,
     ) -> None:
-        """Berechnet Terminal-Reward und -Outcome beider Spieler und finalisiert sie."""
-        for episode, player_number in ((episode_player1, 1), (episode_player2, 2)):
-            episode.finalize(
-                RewardEngine.terminal_reward(game, player_number, reward_config),
-                RewardEngine.terminal_outcome(game, player_number),
-            )
+        episode.finalize_episode(
+            RewardEngine.terminal_outcome(game, 1),
+            RewardEngine.terminal_outcome(game, 2),
+            reward_config["terminal_win"],
+            reward_config["terminal_draw"],
+            gamma,
+        )
 
-    def prepare_transitions(self, episode: Episode, gamma: float) -> list[tuple]:
-        return episode.prepare_transitions(gamma)
+    def get_player_transitions(self, player_number: int) -> list[Transition]:
+        if player_number not in (1, 2):
+            raise ValueError(f"Unknown player_number {player_number!r}; expected 1 or 2")
+        transitions: list[Transition] = []
+        for episode in self.history_buffer.history:
+            transitions.extend(episode.get_next_player_transition(player_number))
+        return transitions
+
+    def get_all_transitions(self) -> list[Transition]:
+        transitions: list[Transition] = []
+        for episode in self.history_buffer.history:
+            transitions.extend(episode.get_all_transitions())
+        return transitions
 
     # ---------- Buffer-Zugriffe ----------
 
@@ -66,39 +88,23 @@ class EpisodeService:
     def save_episode(self, episode: Episode) -> None:
         self.history_buffer.save_episode(episode)
 
-    def save_pair(self, episode_player1: Episode, episode_player2: Episode) -> None:
-        self.history_buffer.save_pair(episode_player1, episode_player2)
-
     def trim(self, max_episodes: int | None = None) -> None:
         self.history_buffer.trim(max_episodes)
 
-    def get_next_episodes(self) -> Iterator[tuple[Episode, Episode]]:
-        return self.history_buffer.pairs()
+    def get_next_episodes(self) -> Iterator[Episode]:
+        return self.history_buffer.episodes()
 
-    def get_episodes_by_id(self, episode_id: int) -> list[Episode]:
-        return self.history_buffer.get_episodes_by_id(episode_id)
+    def get_episode_by_id(self, episode_id: int) -> Episode | None:
+        return self.history_buffer.get_episode_by_id(episode_id)
 
     def get_random_transitions(
         self,
         amount: int,
-        gamma: float,
-        player_number: int | None = 1,
-    ) -> list[tuple]:
-        episodes: list[Episode] = self.history_buffer.by_player(player_number)
-        lengths: list[int] = [episode.get_episode_length() for episode in episodes]
-        total: int = sum(lengths)
-        if total == 0:
+        player_number: int = 1,
+    ) -> list[Transition]:
+        if amount <= 0:
             return []
-
-        cumulative: list[int] = []
-        running: int = 0
-        for length in lengths:
-            running += length
-            cumulative.append(running)
-
-        transitions: list[tuple] = []
-        for position in random.sample(range(total), min(amount, total)):
-            episode_index: int = bisect.bisect_right(cumulative, position)
-            offset: int = position - (cumulative[episode_index - 1] if episode_index else 0)
-            transitions.append(episodes[episode_index].prepare_transition(offset, gamma))
-        return transitions
+        transitions = self.get_player_transitions(player_number)
+        if not transitions:
+            return []
+        return random.sample(transitions, min(amount, len(transitions)))
