@@ -4,7 +4,7 @@ import torch as T
 import torch.nn.functional as F
 
 from Agent.agent_dqn import AgentDQN
-from Agent.normal_q_learning import QNetwork
+from Network.normal_q_learning import QNetwork
 
 
 class AgentDoubleDQN(AgentDQN):

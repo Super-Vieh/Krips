@@ -4,7 +4,7 @@ import torch as T
 import torch.nn as nn
 import torch.optim as optim
 
-from Agent.normal_q_learning import resolve_device
+from Network.normal_q_learning import resolve_device
 
 
 class DualingQNetwork(nn.Module):
