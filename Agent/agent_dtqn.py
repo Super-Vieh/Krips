@@ -62,9 +62,7 @@ class AgentDTQN(Agent):
             self.nn.train(was_training)
 
         row_indices = T.arange(len(sequences), device=device)
-        last_indices = T.as_tensor(
-            [length - 1 for length in lengths], dtype=T.long, device=device
-        )
+        last_indices = T.as_tensor(lengths, dtype=T.long, device=device) - 1
         q_values = self.mask_actions(
             q_values[row_indices, last_indices],
             current_legal_actions,
@@ -111,20 +109,29 @@ class AgentDTQN(Agent):
             has_next_legal = next_legal_mask.any(dim=-1)
             next_q = T.where(has_next_legal, next_q, T.zeros_like(next_q))
 
-        target_values = T.zeros_like(q_selected)
+        rewards_np = np.zeros((len(sequences), max_len), dtype=np.float64)
+        terminal_np = np.ones((len(sequences), max_len), dtype=bool)
         for row, sequence in enumerate(sequences):
             for column, transition in enumerate(sequence):
-                reward = float(transition.reward)
-                if transition.done or transition.next_player_state is None:
-                    target_values[row, column] = reward
-                else:
-                    target_values[row, column] = reward + self.gamma * next_q[row, column]
+                rewards_np[row, column] = float(transition.reward)
+                terminal_np[row, column] = (
+                    transition.done or transition.next_player_state is None
+                )
 
-        loss_mask = T.zeros((len(sequences), max_len), dtype=T.bool, device=device)
+        rewards = T.as_tensor(rewards_np, dtype=q_selected.dtype, device=device)
+        terminal = T.as_tensor(terminal_np, device=device)
+        target_values = T.where(
+            terminal,
+            rewards,
+            rewards + self.gamma * next_q,
+        )
+
+        loss_mask_np = np.zeros((len(sequences), max_len), dtype=bool)
         for row, length in enumerate(lengths):
             start = max(0, length - self.history)
-            loss_mask[row, start:length] = True
+            loss_mask_np[row, start:length] = True
 
+        loss_mask = T.as_tensor(loss_mask_np, device=device)
         return F.mse_loss(q_selected[loss_mask], target_values[loss_mask])
 
     def update_network(self, loss: T.Tensor) -> None:
@@ -157,14 +164,12 @@ class AgentDTQN(Agent):
     ) -> T.Tensor:
         if q_values.ndim != 2:
             raise ValueError("q_values must have shape [batch, action_count]")
-        masks = T.zeros_like(q_values, dtype=T.bool)
+        mask_np = np.zeros(q_values.shape, dtype=bool)
         for row, legal_actions in enumerate(legal_actions_per_sample):
             if not legal_actions:
                 continue
-            legal_indices = T.as_tensor(
-                legal_actions, dtype=T.long, device=q_values.device
-            )
-            masks[row, legal_indices] = True
+            mask_np[row, legal_actions] = True
+        masks = T.as_tensor(mask_np, device=q_values.device)
         return q_values.masked_fill(~masks, float("-inf"))
 
     def save(self, path: str) -> None:
@@ -183,26 +188,31 @@ class AgentDTQN(Agent):
         device = next(self.nn.parameters()).device
         obs_shape = self.nn.obs_dim if isinstance(self.nn.obs_dim, tuple) else (self.nn.obs_dim,)
         obs_dtype = T.long if self.nn.discrete else T.float32
+        np_dtype = np.int64 if self.nn.discrete else np.float32
         max_len = max(len(sequence) for sequence in sequences)
 
-        observations = T.zeros(
+        observations_np = np.zeros(
             (len(sequences), max_len, *obs_shape),
-            dtype=obs_dtype,
-            device=device,
+            dtype=np_dtype,
         )
-        actions = T.zeros(
+        actions_np = np.zeros(
             (len(sequences), max_len, 1),
-            dtype=T.long,
-            device=device,
+            dtype=np.int64,
         )
         lengths: list[int] = []
         for row, sequence in enumerate(sequences):
-            for column, transition in enumerate(sequence):
-                observations[row, column] = T.as_tensor(
-                    transition.state, dtype=obs_dtype, device=device
-                )
-                actions[row, column, 0] = int(transition.action)
-            lengths.append(len(sequence))
+            length = len(sequence)
+            observations_np[row, :length] = np.asarray(
+                [transition.state for transition in sequence],
+                dtype=np_dtype,
+            )
+            actions_np[row, :length, 0] = [
+                int(transition.action) for transition in sequence
+            ]
+            lengths.append(length)
+
+        observations = T.as_tensor(observations_np, dtype=obs_dtype, device=device)
+        actions = T.as_tensor(actions_np, dtype=T.long, device=device)
         return observations, actions, lengths
 
     def _build_next_batch(
@@ -212,28 +222,37 @@ class AgentDTQN(Agent):
         device = next(self.nn.parameters()).device
         obs_shape = self.nn.obs_dim if isinstance(self.nn.obs_dim, tuple) else (self.nn.obs_dim,)
         obs_dtype = T.long if self.nn.discrete else T.float32
+        np_dtype = np.int64 if self.nn.discrete else np.float32
         max_len = max(len(sequence) for sequence in sequences)
 
-        next_observations = T.zeros(
+        next_observations_np = np.zeros(
             (len(sequences), max_len, *obs_shape),
-            dtype=obs_dtype,
-            device=device,
+            dtype=np_dtype,
         )
-        next_actions = T.zeros(
+        next_actions_np = np.zeros(
             (len(sequences), max_len, 1),
-            dtype=T.long,
-            device=device,
+            dtype=np.int64,
         )
         for row, sequence in enumerate(sequences):
-            for column, transition in enumerate(sequence):
-                if transition.next_player_state is not None:
-                    next_observations[row, column] = T.as_tensor(
-                        transition.next_player_state,
-                        dtype=obs_dtype,
-                        device=device,
-                    )
-                if column + 1 < len(sequence):
-                    next_actions[row, column, 0] = int(sequence[column + 1].action)
+            next_columns = [
+                column
+                for column, transition in enumerate(sequence)
+                if transition.next_player_state is not None
+            ]
+            if next_columns:
+                next_observations_np[row, next_columns] = np.asarray(
+                    [sequence[column].next_player_state for column in next_columns],
+                    dtype=np_dtype,
+                )
+            if len(sequence) > 1:
+                next_actions_np[row, : len(sequence) - 1, 0] = [
+                    int(transition.action) for transition in sequence[1:]
+                ]
+
+        next_observations = T.as_tensor(
+            next_observations_np, dtype=obs_dtype, device=device
+        )
+        next_actions = T.as_tensor(next_actions_np, dtype=T.long, device=device)
         return next_observations, next_actions
 
     def _build_next_legal_mask(
@@ -243,18 +262,14 @@ class AgentDTQN(Agent):
         action_count: int,
         device: T.device,
     ) -> T.Tensor:
-        mask = T.zeros(
+        mask_np = np.zeros(
             (len(sequences), max_len, action_count),
-            dtype=T.bool,
-            device=device,
+            dtype=bool,
         )
         for row, sequence in enumerate(sequences):
             for column, transition in enumerate(sequence):
                 legal_actions = transition.next_legal_player_actions
                 if not legal_actions:
                     continue
-                legal_indices = T.as_tensor(
-                    legal_actions, dtype=T.long, device=device
-                )
-                mask[row, column, legal_indices] = True
-        return mask
+                mask_np[row, column, legal_actions] = True
+        return T.as_tensor(mask_np, device=device)
