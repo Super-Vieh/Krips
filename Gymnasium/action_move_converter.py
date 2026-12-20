@@ -1,4 +1,4 @@
-from Klassen.move import DestinationType, Move, OriginType
+from Klassen import DestinationType, Move, OriginType
 
 
 

@@ -3,8 +3,8 @@ from __future__ import annotations
 import torch as T
 import torch.nn.functional as F
 
-from Agent.agent_dqn import AgentDQN
-from Network.normal_q_learning import QNetwork
+from Agent import AgentDQN
+from Network import QNetwork
 
 
 class AgentDoubleDQN(AgentDQN):

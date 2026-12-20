@@ -1,7 +1,6 @@
 import random
 
-from Klassen.game import Game
-from Klassen.move import Move
+from Klassen import Game, Move
 
 
 class RandomBot:

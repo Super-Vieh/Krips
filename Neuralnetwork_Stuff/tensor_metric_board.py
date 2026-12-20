@@ -47,7 +47,7 @@ if __name__ == "__main__":
 
     from tensorboard import program
 
-    from Neuralnetwork_Stuff.configs import CONFIG
+    from Neuralnetwork_Stuff import CONFIG
 
     project_root: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     log_dir: str = os.path.join(project_root, CONFIG["tensorboard_log_dir"])

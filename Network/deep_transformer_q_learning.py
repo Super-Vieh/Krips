@@ -2,15 +2,15 @@ import torch
 import torch.nn as nn
 import numpy as np
 from typing import Optional, Union
-from Network.representations import (
+from Network import (
     ObservationEmbeddingRepresentation,
     ActionEmbeddingRepresentation,
 )
-from Network.position_encodings import PosEnum, PositionEncoding
-from Network.gates import GRUGate, ResGate
-from Network.transformer import TransformerLayer, TransformerIdentityLayer
+from Network import PosEnum, PositionEncoding
+from Network import GRUGate, ResGate
+from Network import TransformerLayer, TransformerIdentityLayer
 
-
+#Initialisiert gewichte
 def init_weights(module):
     if isinstance(module, (nn.Linear, nn.Embedding)):
         module.weight.data.normal_(mean=0.0, std=0.02)
@@ -53,11 +53,11 @@ class DTQN(nn.Module):
 
     def __init__(
         self,
-        obs_dim: int,
+        obs_dim: int, #=1776
         num_actions: int,
-        embed_per_obs_dim: int,
+        embed_per_obs_dim: int,# embeding vektor länge
         action_dim: int,
-        inner_embed_size: int,
+        inner_embed_size: int,# Größe des encodierten State
         num_heads: int,
         num_layers: int,
         history_len: int,
@@ -66,7 +66,7 @@ class DTQN(nn.Module):
         identity: bool = False,
         pos: Union[str, int] = 1,
         discrete: bool = False,
-        vocab_sizes: Optional[Union[np.ndarray, int]] = None,
+        vocab_sizes: Optional[Union[np.ndarray, int]] = None,#Menge and ellementen die encodiert werden müssen
         bag_size: int = 0,
         **kwargs,
     ):

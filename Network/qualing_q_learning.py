@@ -4,7 +4,14 @@ import torch as T
 import torch.nn as nn
 import torch.optim as optim
 
-from Network.normal_q_learning import resolve_device
+from Network import resolve_device
+
+
+def init_weights(module: nn.Module) -> None:
+    if isinstance(module, nn.Linear):
+        module.weight.data.normal_(mean=0.0, std=0.02)
+        if module.bias is not None:
+            module.bias.data.zero_()
 
 
 class DualingQNetwork(nn.Module):
@@ -50,6 +57,7 @@ class DualingQNetwork(nn.Module):
             nn.Linear(advantage_hidden_size, output_size),
         )
 
+        self.apply(init_weights)
         self.optimizer: optim.Adam = optim.Adam(self.parameters(), lr=self.learning_rate)
         self.device: T.device = resolve_device(device)
         self.to(self.device)

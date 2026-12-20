@@ -14,11 +14,11 @@ class ObservationEmbeddingRepresentation(nn.Module):
         super().__init__()
         self.observation_embedding = observation_embedding
 
-    def forward(self, obs: torch.Tensor):
-        batch, seq = obs.size(0), obs.size(1)
+    def forward(self, full_transition_history: torch.Tensor):
+        batch, seq = full_transition_history.size(0), full_transition_history.size(1)
         # Flatten batch and seq dims
-        obs = torch.flatten(obs, start_dim=0, end_dim=1)
-        obs_embed = self.observation_embedding(obs)
+        full_transition_history = torch.flatten(full_transition_history, start_dim=0, end_dim=1)
+        obs_embed = self.observation_embedding(full_transition_history)
         obs_embed = obs_embed.reshape(batch, seq, obs_embed.size(-1))
         return obs_embed
 

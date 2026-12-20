@@ -2,8 +2,7 @@ from random import shuffle
 
 from sympy.core.random import rng
 
-from Klassen import Card, CardType, CardValue, Board , Game, Player
-from Klassen.rules import Rules
+from Klassen import Card, CardType, CardValue, Board, Game, Player, Rules
 import random
 class GameFactory:
         def __init__(self):

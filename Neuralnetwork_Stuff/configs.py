@@ -1,4 +1,5 @@
 CONFIG: dict = {
+    "agent": "dtqn",
     "epsilon": 1.0,
     "epsilon_decay": 0.9,
     "epsilon_min": 0.01,

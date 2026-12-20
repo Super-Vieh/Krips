@@ -7,10 +7,8 @@ import numpy as np
 
 from Klassen import Game
 
-from Transitions.episode import Episode
-from Transitions.transition import Transition
-from .history_buffer import HistoryBuffer
-from Neuralnetwork_Stuff.reward_engine import RewardEngine
+from Transitions import Episode, HistoryBuffer, Transition
+from Neuralnetwork_Stuff import RewardEngine
 
 
 class EpisodeService:

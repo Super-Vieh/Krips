@@ -6,11 +6,10 @@ import gymnasium
 import numpy as np
 from gymnasium import spaces
 
-from Klassen.game import Game
+from Klassen import DestinationType, Game, Move, OriginType
 from Klassen.game_factory import GameFactory
-from Klassen.move import DestinationType, Move, OriginType
 from Neuralnetwork_Stuff import GameEngineEncoder, RewardEngine, Recorder
-from .action_move_converter import ActionMoveConverter
+from Gymnasium import ActionMoveConverter
 
 
 class KripsEnv(gymnasium.Env):

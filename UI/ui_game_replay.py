@@ -30,9 +30,9 @@ from krips_ui import (
     side_for,
     target_position,
 )
-from Gymnasium.leaky_rule_based_bot import LeakyRuleBasedBot
+from Gymnasium import LeakyRuleBasedBot
 from Klassen.game_factory import GameFactory
-from Klassen.move import DestinationType, Move, OriginType
+from Klassen import DestinationType, Move, OriginType
 
 REPLAY_HELP = (
     "Links/Rechts Zug     Enter weiter     A Auto     M Info     Leiste klicken     Esc Ende"

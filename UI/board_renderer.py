@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pygame
 
-from Gymnasium.leaky_rule_based_bot import LeakyRuleBasedBot
+from Gymnasium import LeakyRuleBasedBot
 from Klassen.game_factory import GameFactory
 
 WIDTH = 900

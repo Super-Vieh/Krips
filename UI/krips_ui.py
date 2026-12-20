@@ -40,8 +40,8 @@ from board_renderer import (
     save,
     top_card_pos,
 )
-from Gymnasium.leaky_rule_based_bot import LeakyRuleBasedBot
-from Klassen.move import DestinationType, Move, OriginType
+from Gymnasium import LeakyRuleBasedBot
+from Klassen import DestinationType, Move, OriginType
 
 OWN_ORDER = ("reserve", "waste", "stock")
 OTHER_ORDER = ("stock", "waste", "reserve")

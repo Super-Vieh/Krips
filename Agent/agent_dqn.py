@@ -6,8 +6,8 @@ import numpy as np
 import torch as T
 import torch.nn.functional as F
 
-from Agent.agent import Agent
-from Network.normal_q_learning import QNetwork
+from Agent import Agent
+from Network import QNetwork
 
 
 class AgentDQN(Agent):

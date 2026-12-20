@@ -1,8 +1,6 @@
 import random
 
-from Klassen.card import Card
-from Klassen.game import Game
-from Klassen.move import DestinationType, Move, OriginType
+from Klassen import Card, DestinationType, Game, Move, OriginType
 
 #Von der Ki Implementiert
 class LeakyRuleBasedBot:
