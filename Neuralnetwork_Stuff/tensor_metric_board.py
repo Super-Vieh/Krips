@@ -16,8 +16,32 @@ class TensorMetricBoard:
         self.writer.add_scalar('turn/reward_loss_ratio', reward_loss_ratio, current_move)
         self.writer.add_scalar('turn/valid_moves_ratio', valid_moves_ratio, current_move)
 
-    def log_train(self, step: int, loss: float) -> None:
+    def log_train(
+        self,
+        step: int,
+        loss: float,
+        mean_loss: float | None = None,
+        max_loss: float | None = None,
+        new_fraction: float | None = None,
+    ) -> None:
         self.writer.add_scalar('train/loss', loss, step)
+        if mean_loss is not None:
+            self.writer.add_scalar('train/loss_window_mean', mean_loss, step)
+        if max_loss is not None:
+            self.writer.add_scalar('train/loss_window_max', max_loss, step)
+        if new_fraction is not None:
+            self.writer.add_scalar('train/new_fraction', new_fraction, step)
+
+    def log_episode_age_loss(
+        self,
+        step: int,
+        new_loss: float | None,
+        old_loss: float | None,
+    ) -> None:
+        if new_loss is not None:
+            self.writer.add_scalar('train/loss_new_episodes', new_loss, step)
+        if old_loss is not None:
+            self.writer.add_scalar('train/loss_old_episodes', old_loss, step)
 
     def log_round(self, round_index: int, epsilon: float, mean_loss: float, buffer_episodes: int, collection_seconds: float, training_seconds: float) -> None:
         self.writer.add_scalar('train/epsilon', epsilon, round_index)

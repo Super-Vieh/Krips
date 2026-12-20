@@ -1,6 +1,7 @@
 import os
 import random
 import shutil
+import time
 from collections import deque
 
 import numpy as np
@@ -241,24 +242,154 @@ class AgentTrainer:
 
         return self.history_buffer
 
-    def train_agent(self, configs: dict = CONFIG, new_episode_count: int | None = None):
-        agent: Agent = self._create_agent(configs, training=True)
+    def _split_dtqn_windows(
+        self,
+        raw_sequence: list[Transition],
+        history_len: int,
+        stride: int,
+    ) -> list[list[Transition]]:
+        if len(raw_sequence) <= history_len:
+            return [raw_sequence]
+        stride = max(1, stride)
+        ends = list(range(history_len - 1, len(raw_sequence) - 1, stride))
+        if not ends or ends[-1] != len(raw_sequence) - 1:
+            ends.append(len(raw_sequence) - 1)
+        windows: list[list[Transition]] = []
+        for end in ends:
+            start = max(0, end - history_len + 1)
+            windows.append(raw_sequence[start : end + 1])
+        return windows
+
+    def _dtqn_sequences(
+        self,
+        agent: AgentDTQN,
+        episodes: list[Episode],
+        configs: dict,
+    ) -> list[dict]:
+        history_len = agent.nn.history_len
+        max_stride = max(1, history_len - agent.n_steps)
+        stride = configs.get("context_stride")
+        if stride is None or stride <= 0:
+            stride = max(1, history_len // 2)
+        stride = min(int(stride), max_stride)
+        cache_key = (
+            history_len,
+            agent.history,
+            agent.n_steps,
+            agent.gamma,
+            int(stride),
+        )
+        transitions: list[dict] = []
+        for episode in episodes:
+            cached = getattr(episode, "_dtqn_sequence_cache", None)
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 2
+                and cached[0] == cache_key
+            ):
+                sequences = cached[1]
+            else:
+                raw_sequence = list(episode.get_next_player_transition(1))
+                if not raw_sequence:
+                    sequences = []
+                else:
+                    windows = self._split_dtqn_windows(
+                        raw_sequence, history_len, stride
+                    )
+                    sequences = []
+                    for window in windows:
+                        prepared = agent.prepare_sequence(window, cache=False)
+                        if prepared["valid"].any():
+                            sequences.append(prepared)
+                episode._dtqn_sequence_cache = (cache_key, sequences)
+            for sequence in sequences:
+                sequence["episode_id"] = episode.episode_id
+            transitions.extend(sequences)
+        return transitions
+
+    def train_semi_online(self, configs: dict = CONFIG) -> None:
+        training_agent: Agent = self._create_agent(configs, training=True)
+        epsilon = configs["epsilon"]
+        for round_index in range(configs["training_rounds"]):
+            seed = (
+                configs["seed"]
+                if configs["seed"] is not None
+                else random.randrange(2 ** 32)
+            )
+            round_config = dict(configs, seed=seed, epsilon=epsilon)
+            previous_episodes = len(self.history_buffer.history)
+            collection_start = time.perf_counter()
+            self.run_agent_batched(round_config)
+            collection_end = time.perf_counter()
+            new_episodes = self.history_buffer.history[previous_episodes:]
+            if new_episodes:
+                mean_length = sum(
+                    1
+                    for episode in new_episodes
+                    for state in episode.state_history
+                    if state.player_number == 1
+                ) / len(new_episodes)
+                mean_reward = sum(
+                    sum(
+                        state.reward
+                        for state in episode.state_history
+                        if state.player_number == 1
+                    )
+                    for episode in new_episodes
+                ) / len(new_episodes)
+                outcomes = [
+                    episode.terminal_outcomes.get(1) for episode in new_episodes
+                ]
+                wins = sum(1 for outcome in outcomes if outcome == "win")
+                losses = sum(1 for outcome in outcomes if outcome == "loss")
+                draws = sum(1 for outcome in outcomes if outcome == "draw")
+                self.tensorboard.log_games(
+                    round_index,
+                    mean_length,
+                    mean_reward,
+                    wins / len(new_episodes),
+                    losses / len(new_episodes),
+                    draws / len(new_episodes),
+                )
+            self.history_buffer.trim()
+            training_start = time.perf_counter()
+            mean_loss = self.train_agent(
+                round_config, len(new_episodes), agent=training_agent
+            )
+            training_end = time.perf_counter()
+            if mean_loss is not None:
+                self.tensorboard.log_round(
+                    round_index,
+                    epsilon,
+                    mean_loss,
+                    len(self.history_buffer.history),
+                    collection_end - collection_start,
+                    training_end - training_start,
+                )
+            epsilon = max(
+                configs["epsilon_min"], epsilon * configs["epsilon_decay"]
+            )
+            print(
+                f"Runde {round_index + 1}/{configs['training_rounds']}: "
+                f"seed {seed}, epsilon {epsilon:.4f}"
+            )
+        self.tensorboard.close()
+
+    def train_agent(
+        self,
+        configs: dict = CONFIG,
+        new_episode_count: int | None = None,
+        agent: Agent | None = None,
+    ):
+        if agent is None:
+            agent = self._create_agent(configs, training=True)
         self.current_playing_agent = agent
         uses_sequences: bool = isinstance(agent, AgentDTQN)
 
         episodes: list[Episode] = self.episode_service.history
-        transitions: list[Transition] | list[list[Transition]]
+        transitions: list[Transition] | list[list[Transition]] | list[dict]
         if uses_sequences:
-            transitions = []
-            for episode in episodes:
-                sequence = getattr(episode, "_dtqn_sequence_cache", None)
-                if sequence is None:
-                    raw_sequence = list(episode.get_next_player_transition(1))
-                    if not raw_sequence:
-                        continue
-                    sequence = agent.prepare_sequence(raw_sequence)
-                    episode._dtqn_sequence_cache = sequence
-                transitions.append(sequence)
+            transitions = self._dtqn_sequences(agent, episodes, configs)
         else:
             transitions = self.episode_service.get_player_transitions(1)
         if not transitions:
@@ -266,8 +397,20 @@ class AgentTrainer:
 
         if new_episode_count is None:
             new_episode_count = len(episodes)
+        new_episode_ids: set[int] = set()
+        if uses_sequences and episodes:
+            new_count = max(0, min(new_episode_count, len(episodes)))
+            if new_count:
+                new_episode_ids = {
+                    episode.episode_id for episode in episodes[-new_count:]
+                }
         reserve_caches = getattr(agent, "reserve_caches", None)
         if callable(reserve_caches) and uses_sequences:
+            reset_cache = getattr(agent, "reset_sequence_cache", None)
+            if callable(reset_cache) and agent._slot_counter > max(
+                1024, 2 * len(transitions)
+            ):
+                reset_cache()
             reserve_caches(
                 len(transitions),
                 max(sequence["length"] for sequence in transitions),
@@ -276,6 +419,10 @@ class AgentTrainer:
 
         if updates <= 0:
             return None
+        log_every = max(1, int(configs.get("log_every", 50)))
+        window_losses: list[float] = []
+        window_new = 0
+        window_total = 0
         if isinstance(agent, AgentDTQN):
             total_loss_tensor = None
             for update in range(updates):
@@ -293,15 +440,68 @@ class AgentTrainer:
                     if total_loss_tensor is None
                     else total_loss_tensor + detached
                 )
-                self.update_step += 1
-                if self.update_step % configs["log_every"] == 0:
-                    self.tensorboard.log_train(
-                        self.update_step, float(detached.item())
+                loss_value = float(detached.item())
+                window_losses.append(loss_value)
+                if new_episode_ids:
+                    window_new += sum(
+                        1
+                        for sequence in batch
+                        if isinstance(sequence, dict)
+                        and sequence.get("episode_id") in new_episode_ids
                     )
+                    window_total += len(batch)
+                self.update_step += 1
+                if self.update_step % log_every == 0:
+                    self.tensorboard.log_train(
+                        self.update_step,
+                        loss_value,
+                        mean_loss=float(
+                            sum(window_losses) / len(window_losses)
+                        ),
+                        max_loss=float(max(window_losses)),
+                        new_fraction=(
+                            window_new / window_total
+                            if window_total > 0
+                            else None
+                        ),
+                    )
+                    window_losses = []
+                    window_new = 0
+                    window_total = 0
             flush_finite = getattr(agent, "flush_finite_checks", None)
             if callable(flush_finite):
                 flush_finite()
             mean_loss: float = float(total_loss_tensor.item() / updates)
+            if new_episode_ids:
+                new_transitions = [
+                    sequence
+                    for sequence in transitions
+                    if sequence.get("episode_id") in new_episode_ids
+                ]
+                old_transitions = [
+                    sequence
+                    for sequence in transitions
+                    if sequence.get("episode_id") not in new_episode_ids
+                ]
+                new_loss: float | None = None
+                old_loss: float | None = None
+                with T.no_grad():
+                    if new_transitions:
+                        sample = random.sample(
+                            new_transitions,
+                            min(configs["batch_size"], len(new_transitions)),
+                        )
+                        new_loss = float(agent.compute_loss(sample).item())
+                    if old_transitions:
+                        sample = random.sample(
+                            old_transitions,
+                            min(configs["batch_size"], len(old_transitions)),
+                        )
+                        old_loss = float(agent.compute_loss(sample).item())
+                if new_loss is not None or old_loss is not None:
+                    self.tensorboard.log_episode_age_loss(
+                        self.update_step, new_loss, old_loss
+                    )
         else:
             total_loss: float = 0.0
             for update in range(updates):
@@ -310,9 +510,18 @@ class AgentTrainer:
                 )
                 loss = agent.train_one_turn(batch)
                 total_loss += loss
+                window_losses.append(float(loss))
                 self.update_step += 1
-                if self.update_step % configs["log_every"] == 0:
-                    self.tensorboard.log_train(self.update_step, loss)
+                if self.update_step % log_every == 0:
+                    self.tensorboard.log_train(
+                        self.update_step,
+                        float(loss),
+                        mean_loss=float(
+                            sum(window_losses) / len(window_losses)
+                        ),
+                        max_loss=float(max(window_losses)),
+                    )
+                    window_losses = []
                 if (update + 1) % configs["target_update_every"] == 0:
                     agent.sync_target()
             mean_loss = total_loss / updates
@@ -341,6 +550,10 @@ class AgentTrainer:
                 target_update_frequency=dtqn_config.get(
                     "target_update_frequency", configs.get("target_update_every", 10_000)
                 ),
+                n_steps=dtqn_config.get(
+                    "n_steps", configs.get("n_steps", 1)
+                ),
+                loss=configs.get("loss", "mse"),
             )
         else:
             network = self.load_nn(file_path, configs)

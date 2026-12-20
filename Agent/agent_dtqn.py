@@ -20,15 +20,21 @@ class AgentDTQN(Agent):
         history: int = 50,
         gradient_clip_norm: float | None = 1.0,
         target_update_frequency: int = 10_000,
+        n_steps: int = 1,
+        loss: str = "mse",
     ) -> None:
         if history < 1:
             raise ValueError("history must be at least 1")
         if target_update_frequency < 1:
             raise ValueError("target_update_frequency must be at least 1")
+        if n_steps < 1:
+            raise ValueError("n_steps must be at least 1")
         self.nn: DTQN = nn
         self.target_nn: DTQN | None = target_nn
         self.gamma: float = gamma
         self.history: int = history
+        self.n_steps: int = n_steps
+        self.loss_name: str = loss
         self.gradient_clip_norm: float | None = gradient_clip_norm
         self.target_update_frequency: int = target_update_frequency
         self.num_train_steps: int = 0
@@ -124,7 +130,7 @@ class AgentDTQN(Agent):
                 (new_slots, new_len, action_count), dtype=T.bool, device=device
             )
             new_aux = T.zeros(
-                (new_slots, new_len, 2), dtype=T.float32, device=device
+                (new_slots, new_len, 3), dtype=T.float32, device=device
             )
             new_lengths = T.zeros(new_slots, dtype=T.long, device=device)
             if self._dev_obs is not None:
@@ -161,6 +167,28 @@ class AgentDTQN(Agent):
                 old = self._target_cache
                 new_cache[: old.size(0), : old.size(1), : old.size(2)] = old
             self._target_cache = new_cache
+
+    def reset_sequence_cache(self) -> None:
+        if self._pending_ring is not None or self._dev_obs is not None:
+            device = next(self.nn.parameters()).device
+            if device.type == "xpu":
+                T.xpu.current_stream(device).synchronize()
+        self._cache_owner = object()
+        self._slot_counter = 0
+        self._target_version = 0
+        self._target_cache = None
+        self._dev_obs = None
+        self._dev_actions = None
+        self._dev_next_legal = None
+        self._dev_aux = None
+        self._dev_lengths = None
+        self._next_obs_buf = None
+        self._next_actions_buf = None
+        self._pending_ring = None
+        self._pending_ring_cursor = 0
+        self._pending_stage_key = None
+        self._pending_stage_dev = None
+        self._raw_sequence_cache = {}
 
     def init_selection_cache(self, capacity: int) -> None:
         device = next(self.nn.parameters()).device
@@ -544,6 +572,7 @@ class AgentDTQN(Agent):
                 isinstance(sequence, dict)
                 and sequence.get("history_len") == history_len
                 and sequence.get("history") == self.history
+                and sequence.get("n_steps") == self.n_steps
             ):
                 prepared.append(sequence)
             else:
@@ -596,8 +625,10 @@ class AgentDTQN(Agent):
             aux = None
             slots = None
         model_actions = T.zeros_like(actions) if max_len == 1 else actions
-        full_mask = max_len <= self.history and all(
-            sequence["length"] == max_len for sequence in sequences
+        full_mask = (
+            max_len <= self.history
+            and all(sequence["length"] == max_len for sequence in sequences)
+            and all(bool(np.all(sequence["valid"])) for sequence in sequences)
         )
 
         if compact:
@@ -610,11 +641,13 @@ class AgentDTQN(Agent):
                 self._next_actions_buf = T.zeros_like(actions)
             next_observations = self._next_obs_buf
             next_actions = self._next_actions_buf
-            if max_len > 1:
-                next_observations[:, :-1].copy_(observations[:, 1:])
-                next_actions[:, :-1].copy_(actions[:, 1:])
-            next_observations[:, -1].zero_()
-            next_actions[:, -1].zero_()
+            shift = self.n_steps
+            if max_len > shift:
+                next_observations[:, :-shift].copy_(observations[:, shift:])
+                next_actions[:, :-shift].copy_(actions[:, shift:])
+            tail_start = max(0, max_len - shift)
+            next_observations[:, tail_start:].zero_()
+            next_actions[:, tail_start:].zero_()
         else:
             next_observations, next_actions = self._build_next_batch_cached(sequences)
 
@@ -685,50 +718,57 @@ class AgentDTQN(Agent):
                 T.zeros_like(next_q, dtype=q_selected.dtype),
             )
 
+        gamma_n = self.gamma ** self.n_steps
         if compact:
             if aux.dtype != q_selected.dtype:
                 aux = aux.to(q_selected.dtype)
             rewards = aux[..., 0]
             nonterminal = aux[..., 1]
-            target_values = rewards + next_q * self.gamma * nonterminal
+            valid_mask = aux[..., 2] > 0.5
+            target_values = rewards + next_q * gamma_n * nonterminal
         else:
-            aux_np = np.zeros((2, len(sequences), max_len), dtype=np.float32)
+            aux_np = np.zeros((3, len(sequences), max_len), dtype=np.float32)
             for row, sequence in enumerate(sequences):
                 length = sequence["length"]
                 aux_np[0, row, :length] = sequence["rewards"]
                 aux_np[1, row, :length] = sequence["terminal"]
+                aux_np[2, row, :length] = sequence["valid"]
             aux = T.as_tensor(aux_np, dtype=q_selected.dtype, device=device)
             rewards = aux[0]
             terminal = aux[1].bool()
+            valid_mask = aux[2] > 0.5
             target_values = T.where(
                 terminal,
                 rewards,
-                rewards + self.gamma * next_q,
+                rewards + gamma_n * next_q,
             )
 
+        loss_values = self._per_element_loss(q_selected, target_values)
         if counts is None:
             if full_mask:
-                return F.mse_loss(q_selected, target_values)
-            positions = T.arange(max_len, device=device)
-            starts = T.clamp(lengths_t - self.history, min=0)
-            loss_mask = (positions.unsqueeze(0) >= starts.unsqueeze(1)) & (
-                positions.unsqueeze(0) < lengths_t.unsqueeze(1)
-            )
-            return F.mse_loss(q_selected[loss_mask], target_values[loss_mask])
+                return loss_values.mean()
+            return loss_values[valid_mask].mean()
         weights = T.as_tensor(
             counts, dtype=q_selected.dtype, device=device
         ).unsqueeze(1)
         if full_mask:
             return (
-                (q_selected - target_values) ** 2 * weights
-            ).sum() / (weights.sum() * max_len)
-        positions = T.arange(max_len, device=device)
-        starts = T.clamp(lengths_t - self.history, min=0)
-        loss_mask = (positions.unsqueeze(0) >= starts.unsqueeze(1)) & (
-            positions.unsqueeze(0) < lengths_t.unsqueeze(1)
-        )
-        weights = weights * loss_mask.to(q_selected.dtype)
-        return ((q_selected - target_values) ** 2 * weights).sum() / weights.sum()
+                (loss_values * weights).sum() / (weights.sum() * max_len)
+            )
+        valid_weights = weights * valid_mask.to(q_selected.dtype)
+        return (loss_values * valid_weights).sum() / valid_weights.sum()
+
+    def _per_element_loss(
+        self,
+        q_values: T.Tensor,
+        target_values: T.Tensor,
+    ) -> T.Tensor:
+        if self.loss_name in ("smooth_l1", "huber"):
+            return F.smooth_l1_loss(q_values, target_values, reduction="none")
+        if self.loss_name == "l1":
+            return F.l1_loss(q_values, target_values, reduction="none")
+        difference = q_values - target_values
+        return difference * difference
 
     def _try_compiled_loss(
         self,
@@ -766,7 +806,9 @@ class AgentDTQN(Agent):
                     if os.path.isdir(library) and "LIBRARY_PATH" not in os.environ:
                         os.environ["LIBRARY_PATH"] = library
                     amp = self._amp_nn
-                    gamma = self.gamma
+                    gamma_n = self.gamma ** self.n_steps
+                    shift = self.n_steps
+                    loss_name = self.loss_name
                     history = self.history
                     action_count = self.nn.ffn[-1].out_features
                     master_dtype = self.nn.ffn[0].weight.dtype
@@ -792,15 +834,20 @@ class AgentDTQN(Agent):
                                 obs_bias = (
                                     amp.obs_embedding.observation_embedding.bias
                                 )
-                                next_obs_embed = T.cat(
-                                    (
-                                        obs_embed[:, 1:],
-                                        obs_bias.view(1, 1, -1).expand(
-                                            obs.size(0), 1, -1
+                                if shift < seq_len:
+                                    next_obs_embed = T.cat(
+                                        (
+                                            obs_embed[:, shift:],
+                                            obs_bias.view(1, 1, -1).expand(
+                                                obs.size(0), shift, -1
+                                            ),
                                         ),
-                                    ),
-                                    dim=1,
-                                )
+                                        dim=1,
+                                    )
+                                else:
+                                    next_obs_embed = obs_bias.view(1, 1, -1).expand(
+                                        obs.size(0), seq_len, -1
+                                    )
                             q_values = amp(
                                 obs, acts, precomputed_obs_embedding=obs_embed
                             )
@@ -843,21 +890,25 @@ class AgentDTQN(Agent):
                             rewards = aux_t[..., 0].to(master_dtype)
                             nonterminal = aux_t[..., 1].to(master_dtype)
                             target_values = (
-                                rewards + next_q * gamma * nonterminal
+                                rewards + next_q * gamma_n * nonterminal
                             )
                             if not use_full_mask:
-                                starts = T.clamp(lengths_t - history, min=0)
-                                loss_mask = (
-                                    positions.unsqueeze(0) >= starts.unsqueeze(1)
-                                ) & (
-                                    positions.unsqueeze(0)
-                                    < lengths_t.unsqueeze(1)
-                                )
+                                loss_mask = aux_t[..., 2] > 0.5
+                        if loss_name in ("smooth_l1", "huber"):
+                            loss_values = F.smooth_l1_loss(
+                                q_selected, target_values, reduction="none"
+                            )
+                        elif loss_name == "l1":
+                            loss_values = F.l1_loss(
+                                q_selected, target_values, reduction="none"
+                            )
+                        else:
+                            diff = q_selected - target_values
+                            loss_values = diff * diff
                         if use_full_mask:
-                            return F.mse_loss(q_selected, target_values)
-                        return F.mse_loss(
-                            q_selected[loss_mask], target_values[loss_mask]
-                        )
+                            return loss_values.mean()
+                        mask_float = loss_mask.to(master_dtype)
+                        return (loss_values * mask_float).sum() / mask_float.sum()
 
                     entry = T.compile(loss_function, dynamic=False)
                 except Exception:
@@ -936,9 +987,10 @@ class AgentDTQN(Agent):
                 )[:, :max_missing_len]
                 missing_obs = T.zeros_like(gathered_obs)
                 missing_actions = T.zeros_like(gathered_actions)
-                if max_missing_len > 1:
-                    missing_obs[:, :-1] = gathered_obs[:, 1:]
-                    missing_actions[:, :-1] = gathered_actions[:, 1:]
+                shift = self.n_steps
+                if max_missing_len > shift:
+                    missing_obs[:, :-shift] = gathered_obs[:, shift:]
+                    missing_actions[:, :-shift] = gathered_actions[:, shift:]
             else:
                 missing_obs, missing_actions = self._build_next_batch_cached(
                     missing
@@ -997,13 +1049,22 @@ class AgentDTQN(Agent):
         obs_embed = forward_nn.encode_observations(observations)
         with T.no_grad():
             obs_bias = forward_nn.obs_embedding.observation_embedding.bias
-            next_obs_embed = T.cat(
-                (
-                    obs_embed[:, 1:],
-                    obs_bias.view(1, 1, -1).expand(observations.size(0), 1, -1),
-                ),
-                dim=1,
-            )
+            seq_len = obs_embed.size(1)
+            shift = self.n_steps
+            if shift < seq_len:
+                next_obs_embed = T.cat(
+                    (
+                        obs_embed[:, shift:],
+                        obs_bias.view(1, 1, -1).expand(
+                            observations.size(0), shift, -1
+                        ),
+                    ),
+                    dim=1,
+                )
+            else:
+                next_obs_embed = obs_bias.view(1, 1, -1).expand(
+                    observations.size(0), seq_len, -1
+                )
         q_values = forward_nn(
             observations, actions, precomputed_obs_embedding=obs_embed
         )
@@ -1055,6 +1116,7 @@ class AgentDTQN(Agent):
                         os.environ["LIBRARY_PATH"] = library
                     amp = self._amp_nn
                     use_shared_obs = bool(use_shared_key)
+                    shift = self.n_steps
 
                     def pair_function(obs, acts, next_obs, next_acts):
                         if use_shared_obs:
@@ -1063,15 +1125,21 @@ class AgentDTQN(Agent):
                                 obs_bias = (
                                     amp.obs_embedding.observation_embedding.bias
                                 )
-                                next_obs_embed = T.cat(
-                                    (
-                                        obs_embed[:, 1:],
-                                        obs_bias.view(1, 1, -1).expand(
-                                            obs.size(0), 1, -1
+                                seq_len = obs.size(1)
+                                if shift < seq_len:
+                                    next_obs_embed = T.cat(
+                                        (
+                                            obs_embed[:, shift:],
+                                            obs_bias.view(1, 1, -1).expand(
+                                                obs.size(0), shift, -1
+                                            ),
                                         ),
-                                    ),
-                                    dim=1,
-                                )
+                                        dim=1,
+                                    )
+                                else:
+                                    next_obs_embed = obs_bias.view(
+                                        1, 1, -1
+                                    ).expand(obs.size(0), seq_len, -1)
                             q = amp(obs, acts, precomputed_obs_embedding=obs_embed)
                             with T.no_grad():
                                 next_q = amp(
@@ -1270,15 +1338,21 @@ class AgentDTQN(Agent):
                 ):
                     amp_parameter.copy_(parameter)
 
-    def prepare_sequence(self, sequence: list[Transition] | dict) -> dict:
+    def prepare_sequence(
+        self,
+        sequence: list[Transition] | dict,
+        cache: bool = True,
+    ) -> dict:
         if isinstance(sequence, dict):
             if (
                 sequence.get("history_len") == self.nn.history_len
                 and sequence.get("history") == self.history
+                and sequence.get("n_steps") == self.n_steps
+                and sequence.get("gamma") == self.gamma
             ):
                 return sequence
             sequence = sequence.get("transitions", [])
-        else:
+        elif cache:
             cache_key = id(sequence)
             cached = self._raw_sequence_cache.get(cache_key)
             if cached is not None:
@@ -1326,7 +1400,7 @@ class AgentDTQN(Agent):
         rewards = np.asarray(
             [float(transition.reward) for transition in sequence], dtype=np.float32
         )
-        terminal = np.asarray(
+        base_terminal = np.asarray(
             [
                 transition.done or transition.next_player_state is None
                 for transition in sequence
@@ -1340,49 +1414,100 @@ class AgentDTQN(Agent):
 
         next_observations = None
         next_legal_mask = None
-        shift_ok = length == 0 or sequence[-1].next_player_state is None
-        if shift_ok:
-            for index in range(length - 1):
-                next_state = sequence[index].next_player_state
-                next_legal = sequence[index].next_legal_player_actions
-                next_transition = sequence[index + 1]
-                if next_state is None or not np.array_equal(
-                    np.asarray(next_state), np.asarray(next_transition.state)
-                ):
-                    shift_ok = False
-                    break
-                if list(next_legal or []) != list(next_transition.legal_actions or []):
-                    shift_ok = False
-                    break
-        if not shift_ok:
-            next_observations = np.zeros(
-                (length, *obs_shape), dtype=np_dtype
-            )
-            next_legal_mask = np.zeros((length, action_count), dtype=bool)
-            for row, transition in enumerate(sequence):
-                if transition.next_player_state is not None:
-                    next_observations[row] = np.asarray(
-                        transition.next_player_state, dtype=np_dtype
-                    )
-                if transition.next_legal_player_actions:
-                    next_legal_mask[row, transition.next_legal_player_actions] = True
+        if self.n_steps == 1:
+            rewards_final = rewards
+            terminal = base_terminal
+            valid = np.ones(length, dtype=bool)
+            shift_ok = length == 0 or sequence[-1].next_player_state is None
+            if shift_ok:
+                for index in range(length - 1):
+                    next_state = sequence[index].next_player_state
+                    next_legal = sequence[index].next_legal_player_actions
+                    next_transition = sequence[index + 1]
+                    if next_state is None or not np.array_equal(
+                        np.asarray(next_state), np.asarray(next_transition.state)
+                    ):
+                        shift_ok = False
+                        break
+                    if list(next_legal or []) != list(
+                        next_transition.legal_actions or []
+                    ):
+                        shift_ok = False
+                        break
+            if not shift_ok:
+                next_observations = np.zeros(
+                    (length, *obs_shape), dtype=np_dtype
+                )
+                next_legal_mask = np.zeros((length, action_count), dtype=bool)
+                for row, transition in enumerate(sequence):
+                    if transition.next_player_state is not None:
+                        next_observations[row] = np.asarray(
+                            transition.next_player_state, dtype=np_dtype
+                        )
+                    if transition.next_legal_player_actions:
+                        next_legal_mask[
+                            row, transition.next_legal_player_actions
+                        ] = True
+        else:
+            rewards_final = np.zeros(length, dtype=np.float32)
+            terminal = np.ones(length, dtype=bool)
+            valid = np.zeros(length, dtype=bool)
+            gamma = self.gamma
+            n_steps = self.n_steps
+            for index in range(length):
+                if base_terminal[index]:
+                    rewards_final[index] = rewards[index]
+                    terminal[index] = True
+                    valid[index] = True
+                    continue
+                horizon_end = min(length, index + n_steps)
+                stop = -1
+                for probe in range(index, horizon_end):
+                    if base_terminal[probe]:
+                        stop = probe
+                        break
+                if stop >= 0:
+                    total = 0.0
+                    factor = 1.0
+                    for step in range(index, stop + 1):
+                        total += factor * float(rewards[step])
+                        factor *= gamma
+                    rewards_final[index] = total
+                    terminal[index] = True
+                    valid[index] = True
+                elif index + n_steps < length:
+                    total = 0.0
+                    factor = 1.0
+                    for step in range(index, index + n_steps):
+                        total += factor * float(rewards[step])
+                        factor *= gamma
+                    rewards_final[index] = total
+                    terminal[index] = False
+                    valid[index] = True
+                else:
+                    rewards_final[index] = 0.0
+                    terminal[index] = True
+                    valid[index] = False
 
         prepared = {
             "length": length,
             "observations": observations,
             "actions": actions,
-            "rewards": rewards,
+            "rewards": rewards_final,
             "terminal": terminal,
+            "valid": valid,
             "legal_mask": legal_mask,
             "next_observations": next_observations,
             "next_legal_mask": next_legal_mask,
             "history_len": self.nn.history_len,
             "history": self.history,
+            "n_steps": self.n_steps,
+            "gamma": self.gamma,
             "transitions": sequence,
             "target_version": -1,
             "target_q": None,
         }
-        if not isinstance(raw_list, dict):
+        if cache and not isinstance(raw_list, dict):
             self._raw_sequence_cache[id(raw_list)] = (
                 raw_list,
                 raw_list[0] if raw_list else None,
@@ -1471,7 +1596,7 @@ class AgentDTQN(Agent):
                     pin_memory=True,
                 )
                 aux_pin = T.empty(
-                    (capacity, stored_len, 2),
+                    (capacity, stored_len, 3),
                     dtype=T.float32,
                     pin_memory=True,
                 )
@@ -1507,7 +1632,7 @@ class AgentDTQN(Agent):
                     device=device,
                 ),
                 "aux": T.empty(
-                    (capacity, stored_len, 2), dtype=T.float32, device=device
+                    (capacity, stored_len, 3), dtype=T.float32, device=device
                 ),
                 "lengths": T.empty(capacity, dtype=T.long, device=device),
             }
@@ -1532,12 +1657,14 @@ class AgentDTQN(Agent):
                 actions_np[row, length:, 0] = 0
             legal_row = legal_np[row]
             legal_row[:] = False
+            shift = self.n_steps
             if sequence["next_legal_mask"] is not None:
                 legal_row[:length] = sequence["next_legal_mask"]
-            elif length > 1:
-                legal_row[: length - 1] = sequence["legal_mask"][1:]
+            elif length > shift:
+                legal_row[: length - shift] = sequence["legal_mask"][shift:]
             aux_np[row, :length, 0] = sequence["rewards"]
             aux_np[row, :length, 1] = ~sequence["terminal"]
+            aux_np[row, :length, 2] = sequence["valid"]
             if length < stored_len:
                 aux_np[row, length:] = 0.0
             lengths_np[row] = length
@@ -1609,7 +1736,7 @@ class AgentDTQN(Agent):
             new_next_legal = T.zeros(
                 (new_slots, new_len, action_count), dtype=T.bool, device=device
             )
-            new_aux = T.zeros((new_slots, new_len, 2), dtype=T.float32, device=device)
+            new_aux = T.zeros((new_slots, new_len, 3), dtype=T.float32, device=device)
             new_lengths = T.zeros(new_slots, dtype=T.long, device=device)
             if self._dev_obs is not None:
                 old_slots = self._dev_obs.size(0)
@@ -1643,23 +1770,25 @@ class AgentDTQN(Agent):
                 next_legal_np = np.zeros(
                     (count, stored_len, action_count), dtype=bool
                 )
-                aux_np = np.zeros((count, stored_len, 2), dtype=np.float32)
+                aux_np = np.zeros((count, stored_len, 3), dtype=np.float32)
                 lengths_np = np.zeros(count, dtype=np.int64)
                 slots_np = np.zeros(count, dtype=np.int64)
                 for row, sequence in enumerate(pending):
                     length = sequence["length"]
                     obs_np[row, :length] = sequence["observations"]
                     actions_np[row, :length, 0] = sequence["actions"]
+                    shift = self.n_steps
                     if sequence["next_legal_mask"] is not None:
                         next_legal_np[row, :length] = sequence[
                             "next_legal_mask"
                         ]
-                    elif length > 1:
-                        next_legal_np[row, : length - 1] = sequence[
+                    elif length > shift:
+                        next_legal_np[row, : length - shift] = sequence[
                             "legal_mask"
-                        ][1:]
+                        ][shift:]
                     aux_np[row, :length, 0] = sequence["rewards"]
                     aux_np[row, :length, 1] = ~sequence["terminal"]
+                    aux_np[row, :length, 2] = sequence["valid"]
                     lengths_np[row] = length
                     slots_np[row] = sequence["_dtqn_slot"]
                 pending_slots = T.as_tensor(
@@ -1836,13 +1965,16 @@ class AgentDTQN(Agent):
             (len(sequences), max_len, *obs_shape), dtype=np_dtype
         )
         next_actions_np = np.zeros((len(sequences), max_len, 1), dtype=np.int64)
+        shift = self.n_steps
         for row, sequence in enumerate(sequences):
             length = sequence["length"]
             if sequence["next_observations"] is not None:
                 next_observations_np[row, :length] = sequence["next_observations"]
-            elif length > 1:
-                next_observations_np[row, : length - 1] = sequence["observations"][1:]
-            if length > 1:
+            elif length > shift:
+                next_observations_np[row, : length - shift] = sequence["observations"][shift:]
+            if sequence["next_observations"] is None and length > shift:
+                next_actions_np[row, : length - shift, 0] = sequence["actions"][shift:]
+            elif sequence["next_observations"] is not None and length > 1:
                 next_actions_np[row, : length - 1, 0] = sequence["actions"][1:]
         next_observations = T.as_tensor(
             next_observations_np, dtype=obs_dtype, device=device
@@ -1858,12 +1990,13 @@ class AgentDTQN(Agent):
         device: T.device,
     ) -> T.Tensor:
         mask_np = np.zeros((len(sequences), max_len, action_count), dtype=bool)
+        shift = self.n_steps
         for row, sequence in enumerate(sequences):
             length = sequence["length"]
             if sequence["next_legal_mask"] is not None:
                 mask_np[row, :length] = sequence["next_legal_mask"]
-            elif length > 1:
-                mask_np[row, : length - 1] = sequence["legal_mask"][1:]
+            elif length > shift:
+                mask_np[row, : length - shift] = sequence["legal_mask"][shift:]
         return T.as_tensor(mask_np, device=device)
 
     def _build_batch(

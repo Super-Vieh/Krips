@@ -11,6 +11,9 @@ def main() -> None:
         max_episodes=CONFIG["replay_buffer_size"]
     )
     agent_trainer = AgentTrainer(CONFIG, history_buffer)
+    if CONFIG.get("semi_online", False):
+        agent_trainer.train_semi_online(CONFIG)
+        return
     epsilon = CONFIG["epsilon"]
     for round_index in range(CONFIG["training_rounds"]):
         seed = CONFIG["seed"] if CONFIG["seed"] is not None else random.randrange(2 ** 32)
