@@ -51,11 +51,24 @@ class GameEngineEncoder:
             game.player2.player_waste,
             game.player2.player_reserve,
         )
+        base = 1146
         for index, pile in enumerate(spieler_listen):
             if pile:
                 last_card = pile[-1]
                 if last_card.is_face_up:
                     vektor[index * 52 + last_card._bit_index] = 1
+            length = len(pile)
+            if length > 32:
+                vektor[base + 4] = 1
+            elif length > 16:
+                vektor[base + 3] = 1
+            elif length > 6:
+                vektor[base + 2] = 1
+            elif length > 1:
+                vektor[base + 1] = 1
+            elif length == 1:
+                vektor[base] = 1
+            base += 5
         offset = 312
         for pile in game.board.tableau:
             if pile:
@@ -87,20 +100,6 @@ class GameEngineEncoder:
             vektor[1144] = 1
         else:
             vektor[1145] = 1
-        base = 1146
-        for pile in spieler_listen:
-            length = len(pile)
-            if length > 32:
-                vektor[base + 4] = 1
-            elif length > 16:
-                vektor[base + 3] = 1
-            elif length > 6:
-                vektor[base + 2] = 1
-            elif length > 1:
-                vektor[base + 1] = 1
-            elif length == 1:
-                vektor[base] = 1
-            base += 5
         return np.frombuffer(vektor, dtype=np.int8)
 
 

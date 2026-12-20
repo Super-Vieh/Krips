@@ -22,6 +22,22 @@ from .move import (
     _KRIPS_SKIP_MOVE,
 )
 _SLOT_BITS = tuple(tuple(i for i in range(8) if mask & (1 << i)) for mask in range(256))
+_PLAYER_TABLEAU_BY_MASK = tuple(
+    tuple(tuple(row[slot] for slot in slots) for slots in _SLOT_BITS)
+    for row in _PLAYER_TABLEAU_MOVES
+)
+_PLAYER_FOUNDATION_BY_MASK = tuple(
+    tuple(tuple(row[slot] for slot in slots) for slots in _SLOT_BITS)
+    for row in _PLAYER_FOUNDATION_MOVES
+)
+_TABLEAU_TABLEAU_BY_MASK = tuple(
+    tuple(tuple(row[slot] for slot in slots) for slots in _SLOT_BITS)
+    for row in _TABLEAU_TABLEAU_MOVES
+)
+_TABLEAU_FOUNDATION_BY_MASK = tuple(
+    tuple(tuple(row[slot] for slot in slots) for slots in _SLOT_BITS)
+    for row in _TABLEAU_FOUNDATION_MOVES
+)
 class Rules:
     def __init__(self,game):
         self.game = game
@@ -39,19 +55,21 @@ class Rules:
         game = self.game
         player = game.current_player
         board = game.board
-        parts = []
-        append = parts.append
         stock = player.player_stock
         waste = player.player_waste
         reserve = player.player_reserve
-        for pile in (stock, waste, reserve):
-            if pile:
-                top = pile[-1]
-                append(id(top))
-                append(top.is_face_up)
-            else:
-                append(0)
-                append(False)
+        stock_top = stock[-1] if stock else None
+        waste_top = waste[-1] if waste else None
+        reserve_top = reserve[-1] if reserve else None
+        parts = [
+            id(stock_top) if stock_top is not None else 0,
+            stock_top.is_face_up if stock_top is not None else False,
+            id(waste_top) if waste_top is not None else 0,
+            waste_top.is_face_up if waste_top is not None else False,
+            id(reserve_top) if reserve_top is not None else 0,
+            reserve_top.is_face_up if reserve_top is not None else False,
+        ]
+        append = parts.append
         piles = player.player_piles
         if piles[0] is not stock or piles[1] is not waste or piles[2] is not reserve:
             for pile in piles:
@@ -65,10 +83,7 @@ class Rules:
         opponent = player.opponent
         if opponent is not None:
             opponent_waste = opponent.player_waste
-            if opponent_waste:
-                append(id(opponent_waste[-1]))
-            else:
-                append(0)
+            append(id(opponent_waste[-1]) if opponent_waste else 0)
         else:
             append(0)
         for pile in board.tableau:
@@ -80,10 +95,7 @@ class Rules:
                 append(0)
                 append(False)
         for pile in board.foundations:
-            if pile:
-                append(id(pile[-1]))
-            else:
-                append(0)
+            append(id(pile[-1]) if pile else 0)
         return tuple(parts)
 
     def _compute_groups(self):
@@ -158,7 +170,6 @@ class Rules:
         foundation_moves = []
         opponent_moves = []
         player_piles = player.player_piles
-        slot_bits = _SLOT_BITS
         for origin_value in player_origins:
             pile = player_piles[origin_value]
             if not pile or not pile[-1].is_face_up:
@@ -171,16 +182,12 @@ class Rules:
             mask = empty_tableau
             if expected_tableau < 28:
                 mask |= tableau_masks[expected_tableau]
-            tableau_row = _PLAYER_TABLEAU_MOVES[origin_value]
-            for slot in slot_bits[mask]:
-                tableau_moves.append(tableau_row[slot])
+            tableau_moves.extend(_PLAYER_TABLEAU_BY_MASK[origin_value][mask])
             if rank == 1:
                 foundation_mask = empty_foundations[suit]
             else:
                 foundation_mask = foundation_masks[((rank - 1) << 2) | suit]
-            foundation_row = _PLAYER_FOUNDATION_MOVES[origin_value]
-            for slot in slot_bits[foundation_mask]:
-                foundation_moves.append(foundation_row[slot])
+            foundation_moves.extend(_PLAYER_FOUNDATION_BY_MASK[origin_value][foundation_mask])
             if opponent_code == (((rank + 1) << 2) | suit) or opponent_code == (((rank - 1) << 2) | suit):
                 opponent_moves.append(_PLAYER_OPPONENT_MOVES[origin_value])
 
@@ -193,16 +200,12 @@ class Rules:
             mask = empty_tableau
             if expected_tableau < 28:
                 mask |= tableau_masks[expected_tableau]
-            tableau_row = _TABLEAU_TABLEAU_MOVES[origin_value]
-            for slot in slot_bits[mask]:
-                tableau_moves.append(tableau_row[slot])
+            tableau_moves.extend(_TABLEAU_TABLEAU_BY_MASK[origin_value][mask])
             if rank == 1:
                 foundation_mask = empty_foundations[suit]
             else:
                 foundation_mask = foundation_masks[((rank - 1) << 2) | suit]
-            foundation_row = _TABLEAU_FOUNDATION_MOVES[origin_value]
-            for slot in slot_bits[foundation_mask]:
-                foundation_moves.append(foundation_row[slot])
+            foundation_moves.extend(_TABLEAU_FOUNDATION_BY_MASK[origin_value][foundation_mask])
             if opponent_code == (((rank + 1) << 2) | suit) or opponent_code == (((rank - 1) << 2) | suit):
                 opponent_moves.append(_TABLEAU_OPPONENT_MOVES[origin_value])
 

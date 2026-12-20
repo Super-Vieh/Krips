@@ -163,7 +163,7 @@ class AgentTrainer:
             and not self._disable_collection_pipeline
             and hasattr(agent, "launch_action_ring")
             and hasattr(agent, "finish_action_ring")
-            and batch_size >= 32
+            and batch_size >= 256
             and all(game["observation"].dtype == np.int8 for game in active)
         )
         if pipeline:
@@ -298,6 +298,9 @@ class AgentTrainer:
                     self.tensorboard.log_train(
                         self.update_step, float(detached.item())
                     )
+            flush_finite = getattr(agent, "flush_finite_checks", None)
+            if callable(flush_finite):
+                flush_finite()
             mean_loss: float = float(total_loss_tensor.item() / updates)
         else:
             total_loss: float = 0.0

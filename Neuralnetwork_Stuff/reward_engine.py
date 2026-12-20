@@ -42,7 +42,14 @@ class RewardEngine():
                     if changed[156:312].any() and changed[312:728].any():
                         reward += player_board_weight
             if end_move_weight != 0 or reward != 0:
-                if RewardEngine.did_end_move(game, previous_state, current_state):
+                end_changed = False
+                if game.current_player is not None:
+                    end_player_number = game.current_player.player_number
+                    if end_player_number == 1:
+                        end_changed = changed[0:104].any()
+                    elif end_player_number == 2:
+                        end_changed = changed[156:260].any()
+                if end_changed and RewardEngine.did_end_move(game, previous_state, current_state):
                     reward = end_move_weight
             if space_weight:
                 additional_spaces: int = RewardEngine.count_additional_spaces(previous_state, current_state)

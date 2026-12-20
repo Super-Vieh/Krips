@@ -50,6 +50,12 @@ class ActionMoveConverter:
         self.action_count: int = len(self.action_list)
         self.action_to_move: dict[int, Move] = _ACTION_TO_MOVE
         self.move_to_action: dict[Move, int] = _MOVE_TO_ACTION
+        self._groups_cache_ref = None
+        self._groups_cache_actions: list[int] = []
+        self.krips_actions: tuple[int, ...] = (
+            _KRIPS_CALL_MOVE._action_index,
+            _KRIPS_SKIP_MOVE._action_index,
+        )
 
 
     def convert_action_to_move(self, action: int) -> Move:
@@ -78,6 +84,13 @@ class ActionMoveConverter:
                     raise ValueError("No Move}")
             actions.append(action)
         return actions
+    def convert_groups_to_actions(self, groups) -> list[int]:
+        if groups is self._groups_cache_ref:
+            return list(self._groups_cache_actions)
+        actions = self.convert_multiple_moves_to_actions(groups[4])
+        self._groups_cache_ref = groups
+        self._groups_cache_actions = actions
+        return list(actions)
     def convert_multiple_actions_to_moves(self, list_actions:list[int])->list[Move]:
         if not list_actions:
             return []

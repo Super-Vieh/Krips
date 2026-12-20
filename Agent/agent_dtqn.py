@@ -1208,8 +1208,10 @@ class AgentDTQN(Agent):
             if grads:
                 norms = T._foreach_norm(grads, 2.0)
                 total_norm = T.linalg.vector_norm(T.stack(norms))
-                if not bool(T.isfinite(total_norm)):
-                    raise RuntimeError("Non-finite gradient norm")
+                self._enqueue_finite_check(
+                    T.isfinite(total_norm),
+                    next(self.nn.parameters()).device,
+                )
                 clip_coef = T.clamp(
                     self._clip_norm_tensor / (total_norm + 1e-6),
                     max=1.0,
@@ -1229,7 +1231,9 @@ class AgentDTQN(Agent):
         self.num_train_steps += 1
         if self.num_train_steps % self.target_update_frequency == 0:
             self.sync_target()
-        return float(loss.item())
+        result = float(loss.item())
+        self.flush_finite_checks()
+        return result
 
     def sync_target(self) -> None:
         if self.target_nn is not None:

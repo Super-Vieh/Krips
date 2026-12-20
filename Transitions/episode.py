@@ -90,28 +90,27 @@ class Episode:
 
     def compute_all_transitions(self,gamma):
         self.transition_history = []
-        for index, current in enumerate(self.state_history):
+        next_by_player: dict[int, State | None] = {}
+        last_state = self.state_history[-1] if self.state_history else None
+        reversed_transitions = []
+        for current in reversed(self.state_history):
+            candidate = next_by_player.get(current.player_number)
             next_state = None
             next_legal = None
             discount = 0.0
             next_found = False
-            if not current.done:
-                for next_index in range(index + 1, len(self.state_history)):
-                    candidate = self.state_history[next_index]
-                    if candidate.player_number == current.player_number:
-                        next_state = candidate.state
-                        next_legal = candidate.legal_actions
-                        discount = gamma ** (candidate.move_number - current.move_number)
-                        next_found = True
-                        break
+            if not current.done and candidate is not None:
+                next_state = candidate.state
+                next_legal = candidate.legal_actions
+                discount = gamma ** (candidate.move_number - current.move_number)
+                next_found = True
             done = current.done or not next_found
             terminated = current.terminated
             truncated = current.truncated
-            if done and not (terminated or truncated) and self.state_history:
-                last_state = self.state_history[-1]
+            if done and not (terminated or truncated) and last_state is not None:
                 terminated = last_state.terminated
                 truncated = last_state.truncated
-            self.transition_history.append(
+            reversed_transitions.append(
                 Transition(
                     current.state,
                     current.action,
@@ -127,6 +126,9 @@ class Episode:
                     current.off_turn,
                 )
             )
+            next_by_player[current.player_number] = current
+        reversed_transitions.reverse()
+        self.transition_history = reversed_transitions
 
                     # ---------- Hilfsmethoden ----------
 

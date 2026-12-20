@@ -72,7 +72,14 @@ class KripsEnv(gymnasium.Env):
         #print(reward)
         terminated = self._terminated()
         truncated = self._truncated()
-        info = self._info(not off_turn)
+        if off_turn:
+            if move.origin_type is OriginType.KRIPS and move.origin_value == 1:
+                groups_after = self.game.rules._legal_cache
+            else:
+                groups_after = self.game.rules._get_groups()
+        else:
+            groups_after = self.game.rules._legal_cache
+        info = self._info(not off_turn, groups_after)
 
 
         return (observation,reward,terminated,truncated,info)
@@ -89,12 +96,19 @@ class KripsEnv(gymnasium.Env):
         if self.max_episode_steps is None:
             return False
         return len(self.move_history) >= self.max_episode_steps
-    def _info(self,off_turn:bool)-> dict:
+    def _info(self,off_turn:bool, groups=None)-> dict:
         player_number = None
         if self.game and self.game.current_player:
             player_number = self.game.current_player.player_number
 
-        legal_actions = self.action_move_converter.convert_multiple_moves_to_actions(self.legal_moves(off_turn))
+        if self.game is None or not self.game.is_running:
+            legal_actions = []
+        elif off_turn:
+            legal_actions = list(self.action_move_converter.krips_actions)
+        else:
+            if groups is None:
+                groups = self.game.rules._get_groups()
+            legal_actions = self.action_move_converter.convert_groups_to_actions(groups)
         information :dict ={
             "legal_actions":legal_actions,
             "player_number":player_number
