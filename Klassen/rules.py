@@ -396,7 +396,7 @@ class Rules:
         return not (player.player_waste or player.player_stock or player.player_reserve)
 
     def is_stalemate(self) -> bool:
-        return self.game.stalemate_counter >= 100
+        return self.game.stalemate_counter >= 150
 
     def has_game_ended(self) -> bool:
         return (self.player_has_no_cards(self.game.player1)
