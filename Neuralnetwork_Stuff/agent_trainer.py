@@ -1,6 +1,9 @@
 import os
 import random
 import shutil
+from collections import deque
+
+import numpy as np
 
 import torch as T
 
@@ -32,6 +35,7 @@ class AgentTrainer:
         self.agent_class: type[Agent] | None = agent_class
         self.tensorboard: TensorMetricBoard = TensorMetricBoard(configs["tensorboard_log_dir"])
         self.update_step: int = 0
+        self._disable_collection_pipeline: bool = False
         self.history_buffer: HistoryBuffer = (
             history_buffer
             if history_buffer is not None
@@ -56,9 +60,15 @@ class AgentTrainer:
         agent: Agent = self._create_agent(configs, training=False)
         self.current_playing_agent = agent
         uses_sequences: bool = isinstance(agent, AgentDTQN)
+        ring_selection: bool = (
+            uses_sequences and hasattr(agent, "init_selection_cache")
+        )
+        if ring_selection:
+            agent.init_selection_cache(batch_size)
 
         first_episode_number = self.episode_service.next_episode_id()
 
+        history_len = getattr(agent.nn, "history_len", 50) if uses_sequences else 0
         active: list[dict] = []
         for index in range(batch_size):
             seed = configs["seed"] + index
@@ -79,6 +89,12 @@ class AgentTrainer:
                 "bot": RandomBot(seed),
                 "done": False,
                 "agent_off_turn": False,
+                "sequence": (
+                    deque(maxlen=max(0, history_len - 1))
+                    if uses_sequences and not ring_selection
+                    else None
+                ),
+                "ring_index": index,
             })
 
         def advance(game: dict, actor: int, off_turn: bool, action: int) -> None:
@@ -86,6 +102,24 @@ class AgentTrainer:
                 game["env"], game["episode"], game["observation"], game["legal_actions"],
                 action, actor, off_turn, game["move_number"],
             )
+            if uses_sequences and actor == 1 and game["sequence"] is not None:
+                state = game["episode"].state_history[-1]
+                game["sequence"].append(
+                    Transition(
+                        state=state.state,
+                        action=state.action,
+                        legal_actions=state.legal_actions,
+                        next_player_state=None,
+                        next_legal_player_actions=None,
+                        reward=state.reward,
+                        discount=0.0,
+                        done=state.done,
+                        terminated=state.terminated,
+                        truncated=state.truncated,
+                        player_number=state.player_number,
+                        off_turn=state.off_turn,
+                    )
+                )
             game["move_number"] = move_number
             if done:
                 game["done"] = True
@@ -96,7 +130,77 @@ class AgentTrainer:
             game["legal_actions"] = info["legal_actions"]
             game["player_number"] = info["player_number"]
 
-        while active:
+        def prepare_group(group: list[dict]) -> list[dict]:
+            for game in group:
+                game["agent_off_turn"] = game["player_number"] == 2
+            for game in group:
+                if game["agent_off_turn"]:
+                    action = game["bot"].act(game["legal_actions"])
+                    advance(game, 2, False, action)
+            return [game for game in group if not game["done"]]
+
+        def launch_group(group: list[dict]):
+            return agent.launch_action_ring(
+                [game["ring_index"] for game in group],
+                np.stack([game["observation"] for game in group]),
+                [game["legal_actions"] for game in group],
+                epsilon,
+            )
+
+        def advance_and_prepare_group(
+            group: list[dict], actions: list[int]
+        ) -> list[dict]:
+            for game, action in zip(group, actions):
+                advance(game, 1, game["agent_off_turn"], action)
+            for game in group:
+                if not game["agent_off_turn"] and not game["done"]:
+                    action = game["bot"].act_off_turn(game["legal_actions"])
+                    advance(game, 2, True, action)
+            return prepare_group([game for game in group if not game["done"]])
+
+        pipeline = (
+            ring_selection
+            and not self._disable_collection_pipeline
+            and hasattr(agent, "launch_action_ring")
+            and hasattr(agent, "finish_action_ring")
+            and batch_size >= 32
+            and all(game["observation"].dtype == np.int8 for game in active)
+        )
+        if pipeline:
+            half = len(active) // 2
+            group_a = prepare_group(active[:half])
+            handle_a = launch_group(group_a) if group_a else None
+            group_b = prepare_group(active[half:])
+            actions_a = (
+                agent.finish_action_ring(handle_a)
+                if handle_a is not None
+                else []
+            )
+            handle_b = launch_group(group_b) if group_b else None
+            while handle_b is not None:
+                if group_a:
+                    group_a = advance_and_prepare_group(group_a, actions_a)
+                actions_b = agent.finish_action_ring(handle_b)
+                handle_a = launch_group(group_a) if group_a else None
+                if group_b:
+                    group_b = advance_and_prepare_group(group_b, actions_b)
+                actions_a = (
+                    agent.finish_action_ring(handle_a)
+                    if handle_a is not None
+                    else []
+                )
+                handle_b = launch_group(group_b) if group_b else None
+            while group_a:
+                group_a = advance_and_prepare_group(group_a, actions_a)
+                if not group_a:
+                    break
+                handle_a = launch_group(group_a)
+                actions_a = agent.finish_action_ring(handle_a)
+            groups_done = True
+        else:
+            groups_done = False
+
+        while active and not groups_done:
             for game in active:
                 game["agent_off_turn"] = game["player_number"] == 2
 
@@ -107,8 +211,24 @@ class AgentTrainer:
 
             agent_games = [game for game in active if not game["done"]]
             if agent_games:
-                selection_batch = self._selection_batch(agent_games, uses_sequences)
-                actions = agent.select_action(selection_batch, epsilon)
+                used_ring = False
+                if ring_selection:
+                    obs_np = np.stack(
+                        [game["observation"] for game in agent_games]
+                    )
+                    if obs_np.dtype == np.int8:
+                        actions = agent.select_action_ring(
+                            [game["ring_index"] for game in agent_games],
+                            obs_np,
+                            [game["legal_actions"] for game in agent_games],
+                            epsilon,
+                        )
+                        used_ring = True
+                if not used_ring:
+                    selection_batch = self._selection_batch(
+                        agent_games, uses_sequences
+                    )
+                    actions = agent.select_action(selection_batch, epsilon)
                 for game, action in zip(agent_games, actions):
                     advance(game, 1, game["agent_off_turn"], action)
 
@@ -129,11 +249,16 @@ class AgentTrainer:
         episodes: list[Episode] = self.episode_service.history
         transitions: list[Transition] | list[list[Transition]]
         if uses_sequences:
-            transitions = [
-                list(episode.get_next_player_transition(1))
-                for episode in episodes
-            ]
-            transitions = [sequence for sequence in transitions if sequence]
+            transitions = []
+            for episode in episodes:
+                sequence = getattr(episode, "_dtqn_sequence_cache", None)
+                if sequence is None:
+                    raw_sequence = list(episode.get_next_player_transition(1))
+                    if not raw_sequence:
+                        continue
+                    sequence = agent.prepare_sequence(raw_sequence)
+                    episode._dtqn_sequence_cache = sequence
+                transitions.append(sequence)
         else:
             transitions = self.episode_service.get_player_transitions(1)
         if not transitions:
@@ -141,26 +266,57 @@ class AgentTrainer:
 
         if new_episode_count is None:
             new_episode_count = len(episodes)
+        reserve_caches = getattr(agent, "reserve_caches", None)
+        if callable(reserve_caches) and uses_sequences:
+            reserve_caches(
+                len(transitions),
+                max(sequence["length"] for sequence in transitions),
+            )
         updates: int = configs["updates_per_episode"] * new_episode_count
 
         if updates <= 0:
             return None
-        total_loss: float = 0.0
-
-        for update in range(updates):
-            batch = random.sample(transitions, min(configs["batch_size"], len(transitions)))
-            loss = agent.train_one_turn(batch)
-            total_loss += loss
-            self.update_step += 1
-            if self.update_step % configs["log_every"] == 0:
-                self.tensorboard.log_train(self.update_step, loss)
-            if (update + 1) % configs["target_update_every"] == 0:
-                agent.sync_target()
+        if isinstance(agent, AgentDTQN):
+            total_loss_tensor = None
+            for update in range(updates):
+                batch = random.sample(
+                    transitions, min(configs["batch_size"], len(transitions))
+                )
+                loss = agent.compute_loss(batch)
+                agent.update_network(loss)
+                agent.num_train_steps += 1
+                if agent.num_train_steps % agent.target_update_frequency == 0:
+                    agent.sync_target()
+                detached = loss.detach()
+                total_loss_tensor = (
+                    detached
+                    if total_loss_tensor is None
+                    else total_loss_tensor + detached
+                )
+                self.update_step += 1
+                if self.update_step % configs["log_every"] == 0:
+                    self.tensorboard.log_train(
+                        self.update_step, float(detached.item())
+                    )
+            mean_loss: float = float(total_loss_tensor.item() / updates)
+        else:
+            total_loss: float = 0.0
+            for update in range(updates):
+                batch = random.sample(
+                    transitions, min(configs["batch_size"], len(transitions))
+                )
+                loss = agent.train_one_turn(batch)
+                total_loss += loss
+                self.update_step += 1
+                if self.update_step % configs["log_every"] == 0:
+                    self.tensorboard.log_train(self.update_step, loss)
+                if (update + 1) % configs["target_update_every"] == 0:
+                    agent.sync_target()
+            mean_loss = total_loss / updates
 
         agent.save(os.path.join(configs["savestate_dir"], configs["target_nn_file_path"]))
         if configs["target_nn_file_path"] != configs["nn_file_path"]:
             self.copy_over_nn_file(configs["target_nn_file_path"], configs["nn_file_path"], configs["savestate_dir"])
-        mean_loss: float = total_loss / updates
         print(f"{len(episodes)} Episoden im Buffer ({new_episode_count} neu), {updates} Updates, mittlerer Loss {mean_loss:.4f}")
         return mean_loss
 
@@ -262,24 +418,28 @@ class AgentTrainer:
         ]
 
     def _sequence_for_game(self, game: dict) -> list[Transition]:
-        sequence: list[Transition] = [
-            Transition(
-                state=state.state,
-                action=state.action,
-                legal_actions=state.legal_actions,
-                next_player_state=None,
-                next_legal_player_actions=None,
-                reward=state.reward,
-                discount=0.0,
-                done=state.done,
-                terminated=state.terminated,
-                truncated=state.truncated,
-                player_number=state.player_number,
-                off_turn=state.off_turn,
-            )
-            for state in game["episode"].state_history
-            if state.player_number == 1
-        ]
+        cached = game.get("sequence")
+        if cached is not None:
+            sequence: list[Transition] = list(cached)
+        else:
+            sequence = [
+                Transition(
+                    state=state.state,
+                    action=state.action,
+                    legal_actions=state.legal_actions,
+                    next_player_state=None,
+                    next_legal_player_actions=None,
+                    reward=state.reward,
+                    discount=0.0,
+                    done=state.done,
+                    terminated=state.terminated,
+                    truncated=state.truncated,
+                    player_number=state.player_number,
+                    off_turn=state.off_turn,
+                )
+                for state in game["episode"].state_history
+                if state.player_number == 1
+            ]
         sequence.append(
             Transition(
                 state=game["observation"],
@@ -301,8 +461,8 @@ class AgentTrainer:
     def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, actor: int, off_turn: bool, move_number: int) -> tuple:
         next_observation, reward, terminated, truncated, info = env.step(action, off_turn)
         done: bool = terminated or truncated
-        self.episode_service.add_new_state(
-            episode, observation, action, legal_actions, actor, off_turn,
+        episode.add_new_state(
+            observation, action, legal_actions, actor, off_turn,
             reward, terminated, truncated, move_number,
         )
         return next_observation, done, info, move_number + 1

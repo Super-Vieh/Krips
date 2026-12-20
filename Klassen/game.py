@@ -2,7 +2,7 @@
 
 from .board import Board
 from .card import Card
-from .move import Move, OriginType, DestinationType
+from .move import Move, OriginType, DestinationType, _PLAYER_0_1_MOVE
 from .player import Player
 from .rules import Rules
 # Die Klasse Game beinhaltet alle Daten, die das Spiel selber betreffen.
@@ -71,7 +71,7 @@ class Game:
                     return None
         return None
 
-    def play_move(self, action: Move) -> None:
+    def play_move(self, action: Move, groups=None) -> None:
         #Diese Funktion beinhaltet die Spielregeln und ist der ort an dem das Spielgeschehen stattfindet.
 
         # action ist ein bis zu 4 stelliger string aus Buchsabe, Zahl, Buchtabe ,Zahl
@@ -108,43 +108,48 @@ class Game:
 
         self.is_krips = False
         applied = False
-
-        match (action.origin_type, action.destination_type):
-                case (OriginType.PLAYER,DestinationType.PLAYER):
-                    if action in self.rules.possible_moves_to_player():
-                        self.is_krips = self.rules.move_is_krips(action)
-                        self.play_player_on_player(action)
-                        applied = True
-                case (OriginType.PLAYER,DestinationType.OPPONENT):
-                    if action in self.rules.possible_moves_to_opponent():
-                        self.is_krips = self.rules.move_is_krips(action)
-                        self.play_player_on_opponent(action)
-                        applied = True
-                case (OriginType.PLAYER,DestinationType.TABLEAU):
-                    if action in self.rules.possible_moves_to_tableau():
-                        self.is_krips = self.rules.move_is_krips(action)
-                        self.play_player_on_tableau(action)
-                        applied = True
-                case (OriginType.PLAYER,DestinationType.FOUNDATION):
-                    if action in self.rules.possible_moves_to_foundation():
-                        self.is_krips = self.rules.move_is_krips(action)
-                        self.player_on_foundation(action)
-                        applied = True
-                case (OriginType.TABLEAU,DestinationType.TABLEAU):
-                    if action in self.rules.possible_moves_to_tableau():
-                        self.is_krips = self.rules.move_is_krips(action)
-                        self.play_tableau_on_tableau(action)
-                        applied = True
-                case (OriginType.TABLEAU,DestinationType.FOUNDATION):
-                    if action in self.rules.possible_moves_to_foundation():
-                        self.is_krips = self.rules.move_is_krips(action)
-                        self.play_tableau_on_foundation(action)
-                        applied = True
-                case (OriginType.TABLEAU,DestinationType.OPPONENT):
-                    if action in self.rules.possible_moves_to_opponent():
-                        self.is_krips = self.rules.move_is_krips(action)
-                        self.play_tableau_on_opponent(action)
-                        applied = True
+        rules = self.rules
+        if groups is None:
+            groups = rules._get_groups()
+        origin_type = action.origin_type
+        destination_type = action.destination_type
+        if origin_type is OriginType.PLAYER:
+            if destination_type is DestinationType.PLAYER:
+                if action in groups[1]:
+                    self.is_krips = rules._move_is_krips_with(action, groups[2])
+                    self.play_player_on_player(action)
+                    applied = True
+            elif destination_type is DestinationType.OPPONENT:
+                if action in groups[3]:
+                    self.is_krips = rules._move_is_krips_with(action, groups[2])
+                    self.play_player_on_opponent(action)
+                    applied = True
+            elif destination_type is DestinationType.TABLEAU:
+                if action in groups[0]:
+                    self.is_krips = rules._move_is_krips_with(action, groups[2])
+                    self.play_player_on_tableau(action)
+                    applied = True
+            elif destination_type is DestinationType.FOUNDATION:
+                if action in groups[2]:
+                    self.is_krips = rules._move_is_krips_with(action, groups[2])
+                    self.player_on_foundation(action)
+                    applied = True
+        elif origin_type is OriginType.TABLEAU:
+            if destination_type is DestinationType.TABLEAU:
+                if action in groups[0]:
+                    self.is_krips = rules._move_is_krips_with(action, groups[2])
+                    self.play_tableau_on_tableau(action)
+                    applied = True
+            elif destination_type is DestinationType.FOUNDATION:
+                if action in groups[2]:
+                    self.is_krips = rules._move_is_krips_with(action, groups[2])
+                    self.play_tableau_on_foundation(action)
+                    applied = True
+            elif destination_type is DestinationType.OPPONENT:
+                if action in groups[3]:
+                    self.is_krips = rules._move_is_krips_with(action, groups[2])
+                    self.play_tableau_on_opponent(action)
+                    applied = True
         if not applied:
             return
 
@@ -192,7 +197,7 @@ class Game:
                 player.flip_last_card(action.origin_value)
         elif action.origin_value == 0 and action.destination_value == 1 and self.rules.can_end_turn():
             if player.player_stock and player.player_stock[-1].is_face_up:
-                self.transfer_card(Move(OriginType.PLAYER,0,DestinationType.PLAYER,1))
+                self.transfer_card(_PLAYER_0_1_MOVE)
             self.current_player = player.opponent
         #elif action.origin_value == 1 and action.destination_value == 0:
          #   self.reset_waste(player)

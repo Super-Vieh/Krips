@@ -40,12 +40,9 @@ class GameFactory:
 
         def create_deck(self) -> list[Card]:
             templist = []  # Speichert die Karten
-            card_type = list(CardType)
-            card_value = list(CardValue)
-
-            for i in range(len(card_type)):
-                for j in range(len(card_value)):
-                    templist.append(Card(card_type[i], card_value[j]))
+            for card_type in CardType:
+                for card_value in CardValue:
+                    templist.append(Card(card_type, card_value))
             return templist
         def setup_players(self, game: Game, player1: Player, player2: Player):
             player1.set_opponent(player2)

@@ -60,14 +60,40 @@ class TransformerLayer(nn.Module):
         # So the first timestep can attend only to the first timestep
         # and the last timestep can attend to all observations.
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        attention, self.alpha = self.attention(
-            x,
-            x,
-            x,
-            attn_mask=self.attn_mask[: x.size(1), : x.size(1)],
-            average_attn_weights=True,  # Only affects self.alpha for visualizations
+    def _self_attention(self, x: torch.Tensor) -> torch.Tensor:
+        attention = self.attention
+        if (
+            attention.dropout != 0.0
+            or attention.bias_k is not None
+            or attention.bias_v is not None
+            or attention.add_zero_attn
+            or not attention._qkv_same_embed_dim
+        ):
+            result, self.alpha = attention(
+                x,
+                x,
+                x,
+                attn_mask=self.attn_mask[: x.size(1), : x.size(1)],
+                need_weights=False,
+                average_attn_weights=False,  # Only affects self.alpha for visualizations
+            )
+            return result
+        batch, seq, embed = x.shape
+        num_heads = attention.num_heads
+        head_dim = embed // num_heads
+        q, k, v = F.linear(x, attention.in_proj_weight, attention.in_proj_bias).chunk(
+            3, dim=-1
         )
+        q = q.view(batch, seq, num_heads, head_dim).transpose(1, 2)
+        k = k.view(batch, seq, num_heads, head_dim).transpose(1, 2)
+        v = v.view(batch, seq, num_heads, head_dim).transpose(1, 2)
+        output = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        output = output.transpose(1, 2).reshape(batch, seq, embed)
+        self.alpha = None
+        return attention.out_proj(output)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        attention = self._self_attention(x)
         # Skip connection then LayerNorm
         x = self.attn_gate(x, F.relu(attention))
         x = self.layernorm1(x)
@@ -85,13 +111,7 @@ class TransformerIdentityLayer(TransformerLayer):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_norm1 = self.layernorm1(x)
-        attention, self.alpha = self.attention(
-            x_norm1,
-            x_norm1,
-            x_norm1,
-            attn_mask=self.attn_mask[: x_norm1.size(1), : x_norm1.size(1)],
-            average_attn_weights=True,  # Only affects self.alpha for visualizations
-        )
+        attention = self._self_attention(x_norm1)
         # Skip connection
         x = self.attn_gate(x, F.relu(attention))
         x_norm2 = self.layernorm2(x)

@@ -5,10 +5,28 @@ from typing import TYPE_CHECKING
 from .card import Card, CardValue, CardType
 from .player import Player
 from .board import Board
-from .move import Move, OriginType, DestinationType
+from .move import (
+    Move,
+    OriginType,
+    DestinationType,
+    _PLAYER_TABLEAU_MOVES,
+    _PLAYER_FOUNDATION_MOVES,
+    _PLAYER_OPPONENT_MOVES,
+    _TABLEAU_TABLEAU_MOVES,
+    _TABLEAU_FOUNDATION_MOVES,
+    _TABLEAU_OPPONENT_MOVES,
+    _PLAYER_0_0_MOVE,
+    _PLAYER_0_1_MOVE,
+    _PLAYER_2_2_MOVE,
+    _KRIPS_CALL_MOVE,
+    _KRIPS_SKIP_MOVE,
+)
+_SLOT_BITS = tuple(tuple(i for i in range(8) if mask & (1 << i)) for mask in range(256))
 class Rules:
     def __init__(self,game):
         self.game = game
+        self._legal_cache_key = None
+        self._legal_cache = None
 
     @property
     def current_player(self)->Player:
@@ -17,21 +35,202 @@ class Rules:
     def opposing_player(self)->Player:
         return self.game.current_player.opponent
 
+    def _state_key(self):
+        game = self.game
+        player = game.current_player
+        board = game.board
+        parts = []
+        append = parts.append
+        stock = player.player_stock
+        waste = player.player_waste
+        reserve = player.player_reserve
+        for pile in (stock, waste, reserve):
+            if pile:
+                top = pile[-1]
+                append(id(top))
+                append(top.is_face_up)
+            else:
+                append(0)
+                append(False)
+        piles = player.player_piles
+        if piles[0] is not stock or piles[1] is not waste or piles[2] is not reserve:
+            for pile in piles:
+                if pile:
+                    top = pile[-1]
+                    append(id(top))
+                    append(top.is_face_up)
+                else:
+                    append(0)
+                    append(False)
+        opponent = player.opponent
+        if opponent is not None:
+            opponent_waste = opponent.player_waste
+            if opponent_waste:
+                append(id(opponent_waste[-1]))
+            else:
+                append(0)
+        else:
+            append(0)
+        for pile in board.tableau:
+            if pile:
+                top = pile[-1]
+                append(id(top))
+                append(top.is_face_up)
+            else:
+                append(0)
+                append(False)
+        for pile in board.foundations:
+            if pile:
+                append(id(pile[-1]))
+            else:
+                append(0)
+        return tuple(parts)
+
+    def _compute_groups(self):
+        game = self.game
+        player = game.current_player
+        board = game.board
+        tableau = board.tableau
+        foundations = board.foundations
+
+        stock = player.player_stock
+        waste = player.player_waste
+        reserve = player.player_reserve
+        stock_nonempty = bool(stock)
+        stock_face_up = stock_nonempty and stock[-1].is_face_up
+        waste_nonempty = bool(waste)
+        reserve_nonempty = bool(reserve)
+        reserve_face_up = reserve_nonempty and reserve[-1].is_face_up
+
+        player_origins = []
+        if stock_face_up:
+            player_origins.append(0)
+        if (not stock_nonempty or not stock_face_up) and waste_nonempty:
+            player_origins.append(1)
+        if reserve_face_up:
+            player_origins.append(2)
+        if 0 in player_origins and 1 in player_origins:
+            raise ValueError("Illegal Situaltion")
+
+        tableau_origins = []
+        tableau_masks = [0] * 28
+        empty_tableau = 0
+        for index, pile in enumerate(tableau):
+            if pile:
+                top = pile[-1]
+                tableau_masks[(top._rank << 1) | top._color] |= 1 << index
+                if top.is_face_up:
+                    tableau_origins.append(index)
+            else:
+                empty_tableau |= 1 << index
+
+        foundation_masks = [0] * 56
+        empty_foundations = [0, 0, 0, 0]
+        for slot, pile in enumerate(foundations):
+            if pile:
+                top = pile[-1]
+                foundation_masks[(top._rank << 2) | top._suit] |= 1 << slot
+            else:
+                empty_foundations[slot >> 1] |= 1 << slot
+
+        player_moves = []
+        if stock_face_up or (not stock_nonempty and not waste_nonempty):
+            player_moves.append(_PLAYER_0_1_MOVE)
+        if stock_nonempty and not stock_face_up:
+            player_moves.append(_PLAYER_0_0_MOVE)
+        if reserve_nonempty and not reserve_face_up:
+            player_moves.append(_PLAYER_2_2_MOVE)
+        if not stock_nonempty and waste_nonempty:
+            player_moves.append(_PLAYER_0_0_MOVE)
+
+        opponent = player.opponent
+        if opponent is not None:
+            opponent_waste = opponent.player_waste
+            if opponent_waste:
+                opponent_top = opponent_waste[-1]
+                opponent_code = (opponent_top._rank << 2) | opponent_top._suit
+            else:
+                opponent_code = -1
+        else:
+            opponent_code = -1
+
+        tableau_moves = []
+        foundation_moves = []
+        opponent_moves = []
+        player_piles = player.player_piles
+        slot_bits = _SLOT_BITS
+        for origin_value in player_origins:
+            pile = player_piles[origin_value]
+            if not pile or not pile[-1].is_face_up:
+                continue
+            top = pile[-1]
+            rank = top._rank
+            suit = top._suit
+            color = top._color
+            expected_tableau = ((rank + 1) << 1) | (1 - color)
+            mask = empty_tableau
+            if expected_tableau < 28:
+                mask |= tableau_masks[expected_tableau]
+            tableau_row = _PLAYER_TABLEAU_MOVES[origin_value]
+            for slot in slot_bits[mask]:
+                tableau_moves.append(tableau_row[slot])
+            if rank == 1:
+                foundation_mask = empty_foundations[suit]
+            else:
+                foundation_mask = foundation_masks[((rank - 1) << 2) | suit]
+            foundation_row = _PLAYER_FOUNDATION_MOVES[origin_value]
+            for slot in slot_bits[foundation_mask]:
+                foundation_moves.append(foundation_row[slot])
+            if opponent_code == (((rank + 1) << 2) | suit) or opponent_code == (((rank - 1) << 2) | suit):
+                opponent_moves.append(_PLAYER_OPPONENT_MOVES[origin_value])
+
+        for origin_value in tableau_origins:
+            top = tableau[origin_value][-1]
+            rank = top._rank
+            suit = top._suit
+            color = top._color
+            expected_tableau = ((rank + 1) << 1) | (1 - color)
+            mask = empty_tableau
+            if expected_tableau < 28:
+                mask |= tableau_masks[expected_tableau]
+            tableau_row = _TABLEAU_TABLEAU_MOVES[origin_value]
+            for slot in slot_bits[mask]:
+                tableau_moves.append(tableau_row[slot])
+            if rank == 1:
+                foundation_mask = empty_foundations[suit]
+            else:
+                foundation_mask = foundation_masks[((rank - 1) << 2) | suit]
+            foundation_row = _TABLEAU_FOUNDATION_MOVES[origin_value]
+            for slot in slot_bits[foundation_mask]:
+                foundation_moves.append(foundation_row[slot])
+            if opponent_code == (((rank + 1) << 2) | suit) or opponent_code == (((rank - 1) << 2) | suit):
+                opponent_moves.append(_TABLEAU_OPPONENT_MOVES[origin_value])
+
+        tableau_group = tuple(tableau_moves)
+        player_group = tuple(player_moves)
+        foundation_group = tuple(foundation_moves)
+        opponent_group = tuple(opponent_moves)
+        all_group = tableau_group + player_group + foundation_group + opponent_group
+        return (tableau_group, player_group, foundation_group, opponent_group, all_group)
+
+    def _get_groups(self):
+        key = self._state_key()
+        if key == self._legal_cache_key:
+            return self._legal_cache
+        groups = self._compute_groups()
+        self._legal_cache_key = key
+        self._legal_cache = groups
+        return groups
 
     def get_all_legal_moves(self)->list[Move]:
-        legal_moves :list[Move] = []
-        legal_moves += self.possible_moves_to_tableau()
-        legal_moves += self.possible_moves_to_player()
-        legal_moves += self.possible_moves_to_foundation()
-        legal_moves += self.possible_moves_to_opponent()
-        return legal_moves
+        return list(self._get_groups()[4])
 
     def get_legal_moves_when_not_playing(self)->list[Move]:
         legal_moves :list[Move] = []
-        legal_moves.append(Move(OriginType.KRIPS,1,DestinationType.KRIPS,1))#Krips
+        legal_moves.append(_KRIPS_CALL_MOVE)#Krips
 
 
-        legal_moves.append(Move(OriginType.KRIPS,0,DestinationType.KRIPS,0))#Nothing
+        legal_moves.append(_KRIPS_SKIP_MOVE)#Nothing
         return legal_moves
 
     def can_end_turn(self) -> bool:
@@ -42,56 +241,13 @@ class Rules:
         else:
             return False
     def possible_moves_to_tableau(self)->list[Move]:
-        legal_moves :list[Move] = []
-        for origin_list in OriginType:
-            match(origin_list):
-                case OriginType.PLAYER:
-                    legal_player_origins = self.get_legal_player_origins_to_move_a_card()
-                    for origin_value in legal_player_origins:
-                        legal_moves+= self.possible_tableau_moves_from_origin(OriginType.PLAYER,origin_value)
-                case OriginType.TABLEAU:
-                    legal_tableau_origins = self.get_legal_tableau_origins_to_move_a_card()
-                    for origin_value in legal_tableau_origins:
-                        legal_moves+=self.possible_tableau_moves_from_origin(OriginType.TABLEAU, origin_value)
-        return legal_moves
+        return list(self._get_groups()[0])
     def possible_moves_to_player(self)->list[Move]:
-        legal_moves :list[Move] = []
-        if ((self.current_player.player_stock and self.current_player.player_stock[-1].is_face_up== True)
-                or(not self.current_player.player_stock and not self.current_player.player_waste)):
-            legal_moves.append(Move(OriginType.PLAYER,0,DestinationType.PLAYER,1))
-        if self.current_player.player_stock and self.current_player.player_stock[-1].is_face_up== False:
-            legal_moves.append(Move(OriginType.PLAYER,0,DestinationType.PLAYER,0))
-        if self.current_player.player_reserve and self.current_player.player_reserve[-1].is_face_up== False:
-            legal_moves.append(Move(OriginType.PLAYER,2,DestinationType.PLAYER,2))
-        if not self.current_player.player_stock and self.current_player.player_waste:
-            legal_moves.append(Move(OriginType.PLAYER,0,DestinationType.PLAYER,0))
-        return legal_moves
+        return list(self._get_groups()[1])
     def possible_moves_to_foundation(self) -> list[Move]:
-        legal_moves: list[Move] = []
-        for origin_list in OriginType:
-            match (origin_list):
-                case OriginType.PLAYER:
-                    legal_player_origins = self.get_legal_player_origins_to_move_a_card()
-                    for origin_value in legal_player_origins:
-                        legal_moves += self.possible_foundation_moves_from_origin(OriginType.PLAYER, origin_value)
-                case OriginType.TABLEAU:
-                    legal_tableau_origins = self.get_legal_tableau_origins_to_move_a_card()
-                    for origin_value in legal_tableau_origins:
-                        legal_moves += self.possible_foundation_moves_from_origin(OriginType.TABLEAU, origin_value)
-        return legal_moves
+        return list(self._get_groups()[2])
     def possible_moves_to_opponent(self) -> list[Move]:
-        legal_moves: list[Move] = []
-        for origin_list in OriginType:
-            match (origin_list):
-                case OriginType.PLAYER:
-                    legal_player_origins = self.get_legal_player_origins_to_move_a_card()
-                    for origin_value in legal_player_origins:
-                        legal_moves += self.possible_opponent_moves_from_origin(OriginType.PLAYER, origin_value)
-                case OriginType.TABLEAU:
-                    legal_tableau_origins = self.get_legal_tableau_origins_to_move_a_card()
-                    for origin_value in legal_tableau_origins:
-                        legal_moves += self.possible_opponent_moves_from_origin(OriginType.TABLEAU, origin_value)
-        return legal_moves
+        return list(self._get_groups()[3])
     def possible_opponent_moves_from_origin(self,origin_type:OriginType, origin_value:int) -> list[Move]:
         move_list: list[Move] = []
         if origin_type == OriginType.PLAYER:
@@ -102,12 +258,18 @@ class Rules:
         if not source_pile or not source_pile[-1].is_face_up:
             return move_list
         origin_card: Card = source_pile[-1]
-
-        if self.opposing_player.player_waste:
-            top: Card = self.opposing_player.player_waste[-1]
-            if (top.card_rank.value in (origin_card.card_rank.value + 1, origin_card.card_rank.value - 1)
-                    and top.card_type == origin_card.card_type):
-                move_list.append(Move(origin_type, origin_value, DestinationType.OPPONENT, 0))
+        opponent_waste = self.opposing_player.player_waste
+        if opponent_waste:
+            top: Card = opponent_waste[-1]
+            if (top._suit == origin_card._suit
+                    and (top._rank == origin_card._rank + 1 or top._rank == origin_card._rank - 1)):
+                if origin_type is OriginType.PLAYER:
+                    maybe_move = _PLAYER_OPPONENT_MOVES[origin_value]
+                elif origin_type is OriginType.TABLEAU:
+                    maybe_move = _TABLEAU_OPPONENT_MOVES[origin_value]
+                else:
+                    maybe_move = Move(origin_type, origin_value, DestinationType.OPPONENT, 0)
+                move_list.append(maybe_move)
         return move_list
     def possible_foundation_moves_from_origin(self,origin_type:OriginType, origin_value:int)->list[Move]:
         move_list: list[Move] = []
@@ -119,10 +281,24 @@ class Rules:
         if not source_pile or not source_pile[-1].is_face_up:
             return move_list
         origin_card: Card = source_pile[-1]
-
+        rank = origin_card._rank
+        suit = origin_card._suit
+        is_player = origin_type is OriginType.PLAYER
+        is_tableau = origin_type is OriginType.TABLEAU
         for slot in range(0, 8):
-            if self.can_play_on_foundation(origin_card, slot):
-                move_list.append(Move(origin_type, origin_value, DestinationType.FOUNDATION, slot))
+            target = self.game.board.foundations[slot]
+            if not target:
+                allowed = rank == 1 and suit == (slot >> 1)
+            else:
+                target_top = target[-1]
+                allowed = target_top._rank + 1 == rank and target_top._suit == suit
+            if allowed:
+                if is_player:
+                    move_list.append(_PLAYER_FOUNDATION_MOVES[origin_value][slot])
+                elif is_tableau:
+                    move_list.append(_TABLEAU_FOUNDATION_MOVES[origin_value][slot])
+                else:
+                    move_list.append(Move(origin_type, origin_value, DestinationType.FOUNDATION, slot))
         return move_list
 
     def possible_tableau_moves_from_origin(self,origin_type:OriginType, origin_value:int)->list[Move]:
@@ -135,10 +311,20 @@ class Rules:
         if not source_pile or not source_pile[-1].is_face_up:
             return move_list
         origin_card: Card = source_pile[-1]
-
+        rank = origin_card._rank
+        color = origin_card._color
+        tableau = self.game.board.tableau
+        is_player = origin_type is OriginType.PLAYER
+        is_tableau = origin_type is OriginType.TABLEAU
         for slot in range(0, 8):
-            if self.can_play_on_tableau(origin_card, slot):
-                move_list.append(Move(origin_type,origin_value,DestinationType.TABLEAU,slot))
+            target = tableau[slot]
+            if not target or (target[-1]._rank == rank + 1 and target[-1]._color != color):
+                if is_player:
+                    move_list.append(_PLAYER_TABLEAU_MOVES[origin_value][slot])
+                elif is_tableau:
+                    move_list.append(_TABLEAU_TABLEAU_MOVES[origin_value][slot])
+                else:
+                    move_list.append(Move(origin_type, origin_value, DestinationType.TABLEAU, slot))
         return move_list
 
 
@@ -149,23 +335,13 @@ class Rules:
         if not tableau:
             return True  # leeres Tableau darf belegt werden
         top: Card = tableau[-1]
-        return top.card_rank.value == card.card_rank.value + 1 and top.farbe != card.farbe
+        return top._rank == card._rank + 1 and top._color != card._color
     def can_play_on_foundation(self, card: Card, slot: int) -> bool:
         foundation: list[Card] = self.game.board.foundations[slot]
-        card_type: CardType = None
-        match slot:
-            case 0 | 1:
-                card_type = CardType.Pik
-            case 2 | 3:
-                card_type = CardType.Coeur
-            case 4 | 5:
-                card_type = CardType.Treff
-            case 6 | 7:
-                card_type = CardType.Karro
         if not foundation :
-            return card.card_rank == CardValue.ACE and card_type == card.card_type
+            return card._rank == 1 and card._suit == (slot >> 1)
         top: Card = foundation[-1]
-        return top.card_rank.value +1 == card.card_rank.value  and top.card_type == card.card_type
+        return top._rank + 1 == card._rank and top._suit == card._suit
 
     def get_legal_tableau_origins_to_move_a_card(self):
         origin_value = []
@@ -188,13 +364,15 @@ class Rules:
         return origin_value
 
     def could_be_krips(self):
-        if self.possible_moves_to_foundation():
+        if self._get_groups()[2]:
             return True
         else:
             return False
 
     def move_is_krips(self,move:Move)->bool:
-        possible_moves = self.possible_moves_to_foundation()
+        return self._move_is_krips_with(move, self._get_groups()[2])
+
+    def _move_is_krips_with(self, move: Move, possible_moves) -> bool:
         if (move.origin_type == OriginType.PLAYER
                 and move.destination_type == DestinationType.PLAYER
                 and move.origin_value == 0

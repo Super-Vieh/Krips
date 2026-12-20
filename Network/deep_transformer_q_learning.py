@@ -168,12 +168,20 @@ class DTQN(nn.Module):
         self.history_len = history_len
         self.apply(init_weights)
 
+    def encode_observations(self, obss: torch.Tensor) -> torch.Tensor:
+        if not self.discrete:
+            target_dtype = self.position_embedding.position_encoding.dtype
+            if obss.dtype != target_dtype:
+                obss = obss.to(target_dtype)
+        return self.obs_embedding(obss)
+
     def forward(
         self,
         obss: torch.Tensor,
         actions: Optional[torch.Tensor] = None,
         bag_obss: Optional[torch.Tensor] = None,
         bag_actions: Optional[torch.Tensor] = None,
+        precomputed_obs_embedding: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         obss    is  batch x seq_len  x obs_dim
@@ -191,7 +199,10 @@ class DTQN(nn.Module):
             obs_dim == self.obs_dim
         ), f"Obs dim is incorrect. Expected {self.obs_dim} got {obs_dim}"
 
-        token_embeddings = self.obs_embedding(obss)
+        if precomputed_obs_embedding is None:
+            token_embeddings = self.encode_observations(obss)
+        else:
+            token_embeddings = precomputed_obs_embedding
 
         # Just to keep shapes correct if we choose to disble including actions
         if self.action_embedding is not None:

@@ -24,10 +24,17 @@ class Episode:
                     move_number: int):
         if self._finalized:
             raise RuntimeError(f"Episode {self.episode_id} is finalized; no further steps allowed")
-        if any(value is None for value in (
-            state, action, legal_actions, actor, off_turn,
-            reward, terminated, truncated, move_number,
-        )):
+        if (
+            state is None
+            or action is None
+            or legal_actions is None
+            or actor is None
+            or off_turn is None
+            or reward is None
+            or terminated is None
+            or truncated is None
+            or move_number is None
+        ):
             raise ValueError("Step has Null Values")
         if actor not in (1, 2):
             raise ValueError(f"Unknown actor {actor!r}; expected 1 or 2")
@@ -37,16 +44,16 @@ class Episode:
             raise ValueError("move_number must be strictly increasing")
         self.state_history.append(
             State(
-                state=state,
-                action=action,
-                legal_actions=legal_actions,
-                reward=reward,
-                done=terminated or truncated,
-                terminated=terminated,
-                truncated=truncated,
-                player_number=actor,
-                off_turn=off_turn,
-                move_number=move_number,
+                state,
+                action,
+                legal_actions,
+                reward,
+                terminated or truncated,
+                terminated,
+                truncated,
+                actor,
+                off_turn,
+                move_number,
             )
         )
     def finalize_episode(self,player_one_outcome:str,player_two_outcome:str,terminal_win,terminal_draw,gamma):
@@ -106,18 +113,18 @@ class Episode:
                 truncated = last_state.truncated
             self.transition_history.append(
                 Transition(
-                    state=current.state,
-                    action=current.action,
-                    legal_actions=current.legal_actions,
-                    next_player_state=next_state,
-                    next_legal_player_actions=next_legal,
-                    reward=current.reward,
-                    discount=discount,
-                    done=done,
-                    terminated=terminated,
-                    truncated=truncated,
-                    player_number=current.player_number,
-                    off_turn=current.off_turn,
+                    current.state,
+                    current.action,
+                    current.legal_actions,
+                    next_state,
+                    next_legal,
+                    current.reward,
+                    discount,
+                    done,
+                    terminated,
+                    truncated,
+                    current.player_number,
+                    current.off_turn,
                 )
             )
 
@@ -165,15 +172,15 @@ class Episode:
         last_state = self.state_history[-1]
         self.state_history.append(
             State(
-                state=last_state.state,
-                action=off_turn_skip_action,
-                legal_actions=list(off_turn_legal_actions),
-                reward=reward,
-                done=True,
-                terminated=last_state.terminated,
-                truncated=last_state.truncated,
-                player_number=player_number,
-                off_turn=True,
-                move_number=last_state.move_number + 1,
+                last_state.state,
+                off_turn_skip_action,
+                list(off_turn_legal_actions),
+                reward,
+                True,
+                last_state.terminated,
+                last_state.truncated,
+                player_number,
+                True,
+                last_state.move_number + 1,
             )
         )

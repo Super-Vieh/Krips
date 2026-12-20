@@ -25,12 +25,12 @@ class Player:
         if len(self.own_deck) != 52:
             raise ValueError("Deck has less than 52 cards")
         # Erstellung des Dreizehner Päckchens
-        for _ in range(13):
-            self.receive_card(self.own_deck.pop(), 2)
+        reserve_cards = self.own_deck[-13:]
+        del self.own_deck[-13:]
+        self.player_piles[2].extend(reversed(reserve_cards))
 
         self.flip_last_card(2)
-        for card in self.own_deck:
-            self.receive_card(card, 0)
+        self.player_piles[0].extend(self.own_deck)
 
 
     def flip_last_card(self, list:int) -> None:

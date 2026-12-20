@@ -46,22 +46,25 @@ class KripsEnv(gymnasium.Env):
         self.game = factory.set_up_game(seed)
 
         self.move_history = []
-        self.recorder = Recorder(self.game)
-        return self._observe(), self._info(False)
+        observation = self._observe()
+        self.recorder = Recorder(self.game, observation)
+        return observation, self._info(False)
 
     def step(self, action: int, off_turn: bool):
         if self.game is None or not self.game.is_running:
             raise RuntimeError("step() called on a finished or uninitialized game")
+        groups = None
         if off_turn:
             legal_moves = self.game.rules.get_legal_moves_when_not_playing()
         else:
-            legal_moves = self.game.rules.get_all_legal_moves()
+            groups = self.game.rules._get_groups()
+            legal_moves = list(groups[4])
         move = self.action_move_converter.convert_action_to_move(action)
         if move in legal_moves:
             if off_turn:
                 self.game.play_move_off_turn(move)
             else:
-                self.game.play_move(move)
+                self.game.play_move(move, groups)
             self.move_history.append(move)
         observation = self._observe()
         self.recorder.add_state(observation)

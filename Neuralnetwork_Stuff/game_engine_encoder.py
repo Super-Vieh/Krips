@@ -38,47 +38,81 @@ class GameEngineEncoder:
         [1171:1176]  -> Spieler 2 Dreizehner Bits
         """
 
-        vektor: list = []
-        spieler_listen: list[list[Card]] = []
+        vektor = bytearray(1176)
         # spielerfeld listen is a list of all list that are on the playing field.
         # it is a list of lists and so are platzliste and mittlereliste. they can be added
-        spielfeld_listen: list[list[Card]] = game.board.tableau + game.board.foundations
-
         # spieler listen is a list of all lists that belong to the players the list itself is also a list of list
         # but the game.player1 and game.player2 list are only simple lists
-        spieler_listen.append(game.player1.player_stock)
-        spieler_listen.append(game.player1.player_waste)
-        spieler_listen.append(game.player1.player_reserve)
-
-        spieler_listen.append(game.player2.player_stock)
-        spieler_listen.append(game.player2.player_waste)
-        spieler_listen.append(game.player2.player_reserve)
-        for list in spieler_listen:
-            vektor+=GameEngineEncoder.transform_to_52bitvektor_last_card(list)
-        for list in spielfeld_listen:
-            vektor += GameEngineEncoder.transform_to_52bitvektor(list)
-
-        vektor+=GameEngineEncoder.create_player_bits(game)
-        for list in spieler_listen:
-            vektor+=GameEngineEncoder.create_pile_length_bits(list)
-
-        return np.array(vektor, dtype=np.int8)
+        spieler_listen: list[list[Card]] = (
+            game.player1.player_stock,
+            game.player1.player_waste,
+            game.player1.player_reserve,
+            game.player2.player_stock,
+            game.player2.player_waste,
+            game.player2.player_reserve,
+        )
+        for index, pile in enumerate(spieler_listen):
+            if pile:
+                last_card = pile[-1]
+                if last_card.is_face_up:
+                    vektor[index * 52 + last_card._bit_index] = 1
+        offset = 312
+        for pile in game.board.tableau:
+            if pile:
+                if pile[-1].is_face_up:
+                    for card in pile:
+                        if card.is_face_up:
+                            vektor[offset + card._bit_index] = 1
+                else:
+                    for card in pile:
+                        if card.is_face_up:
+                            vektor[offset + card._bit_index] = 1
+                        else:
+                            break
+            offset += 52
+        for pile in game.board.foundations:
+            if pile:
+                if pile[-1].is_face_up:
+                    for card in pile:
+                        if card.is_face_up:
+                            vektor[offset + card._bit_index] = 1
+                else:
+                    for card in pile:
+                        if card.is_face_up:
+                            vektor[offset + card._bit_index] = 1
+                        else:
+                            break
+            offset += 52
+        if game.current_player.player_number == 1:
+            vektor[1144] = 1
+        else:
+            vektor[1145] = 1
+        base = 1146
+        for pile in spieler_listen:
+            length = len(pile)
+            if length > 32:
+                vektor[base + 4] = 1
+            elif length > 16:
+                vektor[base + 3] = 1
+            elif length > 6:
+                vektor[base + 2] = 1
+            elif length > 1:
+                vektor[base + 1] = 1
+            elif length == 1:
+                vektor[base] = 1
+            base += 5
+        return np.frombuffer(vektor, dtype=np.int8)
 
 
 
     @staticmethod
     def transform_to_52bitvektor(list: list[Card]) -> list[int]:
-        dict_suit: dict[CardType, int] = {
-            CardType.Pik: 0,
-            CardType.Coeur: 1,
-            CardType.Treff: 2,
-            CardType.Karro: 3
-        }
         empty_list: list[int] = [0] * 52
         if not list:  # wenn die liste kein element hat wird ein voller 0 vektor zurückgegeben
             return empty_list
+        last_face_up = list[-1].is_face_up
         for card in list:
-            if card.is_face_up == False and list[-1].is_face_up == False:
+            if card.is_face_up == False and last_face_up == False:
                 # wenn die Karte nicht offen ist, dann wird sie nicht in den Vektor aufgenommen
                 # das list[-1] ist für doe spielerlisten da dort die letze karte die erste ist
                 break
@@ -86,8 +120,7 @@ class GameEngineEncoder:
                 # wenn die Karte nicht offen ist, dann wird sie nicht in den Vektor aufgenommen
                 # die zweite überprüfung is notwending da im ersten if auf eine kombination
                 continue
-            mult: int = dict_suit[card.card_type]
-            empty_list[(mult * 13) + card.card_rank.value - 1] = 1
+            empty_list[card._bit_index] = 1
             # der intex wird berechnet durch die art von Karte 0-3 und den Wert1-13
 
         return empty_list
@@ -97,17 +130,10 @@ class GameEngineEncoder:
         if not list:
             empty_list: list[int] = [0] * 52
             return empty_list
-        dict_suit: dict[CardType, int] = {
-            CardType.Pik: 0,
-            CardType.Coeur: 1,
-            CardType.Treff: 2,
-            CardType.Karro: 3
-        }
         empty_list: list[int] = [0] * 52
         last_card = list[-1]
         if last_card.is_face_up:
-            bit_index= (13* dict_suit[last_card.card_type]+last_card.card_rank.value)-1
-            empty_list[bit_index] = 1
+            empty_list[last_card._bit_index] = 1
             return empty_list
         else:
             return empty_list

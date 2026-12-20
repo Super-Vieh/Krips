@@ -4,9 +4,11 @@ from Klassen import Game
 from .game_engine_encoder import GameEngineEncoder
 #from Klassen import print_top,print_sidesplus,print_bot
 class Recorder:
-    def __init__(self,game:Game) -> None:
+    def __init__(self,game:Game, initial_state: np.ndarray | None = None) -> None:
         self.game: Game = game
-        self.all_states: list[np.ndarray] = [GameEngineEncoder.encode_states(self.game)]
+        if initial_state is None:
+            initial_state = GameEngineEncoder.encode_states(self.game)
+        self.all_states: list[np.ndarray] = [initial_state]
 
     def add_state(self,observation):
         self.all_states.append(observation)

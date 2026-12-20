@@ -18,14 +18,39 @@ class RewardEngine():
         current_state: np.ndarray =recorder.all_states[-1]
         previous_state: np.ndarray | None = recorder.all_states[-2]
         before_previous_state: np.ndarray | None = recorder.all_states[-3]
-
-        if not RewardEngine.did_an_action_do_something(previous_state, current_state): reward -= weights["no_change_penalty"]
-        if RewardEngine.punish_back_and_forth(before_previous_state, current_state): reward -= weights["back_and_forth_penalty"]
-        if RewardEngine.put_card_in_the_middel(previous_state, current_state): reward += weights["card_to_middle_reward"]
-        if RewardEngine.card_fromplayer_toboard(game,previous_state, current_state): reward += weights["card_player_to_board_reward"]
-        if RewardEngine.did_end_move(game,previous_state, current_state): reward = weights["end_move_reward"]
-        additional_spaces: int = RewardEngine.count_additional_spaces(previous_state, current_state)
-        reward += additional_spaces * weights["new_space_reward"]
+        no_change_weight = weights["no_change_penalty"]
+        back_and_forth_weight = weights["back_and_forth_penalty"]
+        middle_weight = weights["card_to_middle_reward"]
+        player_board_weight = weights["card_player_to_board_reward"]
+        end_move_weight = weights["end_move_reward"]
+        space_weight = weights["new_space_reward"]
+        if no_change_weight or back_and_forth_weight or middle_weight or player_board_weight or end_move_weight or space_weight:
+            changed = current_state != previous_state
+            if no_change_weight and not changed.any():
+                reward -= no_change_weight
+            if back_and_forth_weight and before_previous_state is not None:
+                if np.array_equal(before_previous_state, current_state):
+                    reward -= back_and_forth_weight
+            if middle_weight and changed[728:1144].any():
+                reward += middle_weight
+            if player_board_weight and game.current_player is not None:
+                player_number = game.current_player.player_number
+                if player_number == 1:
+                    if changed[0:156].any() and changed[312:728].any():
+                        reward += player_board_weight
+                elif player_number == 2:
+                    if changed[156:312].any() and changed[312:728].any():
+                        reward += player_board_weight
+            if end_move_weight != 0 or reward != 0:
+                if RewardEngine.did_end_move(game, previous_state, current_state):
+                    reward = end_move_weight
+            if space_weight:
+                additional_spaces: int = RewardEngine.count_additional_spaces(previous_state, current_state)
+                reward += additional_spaces * space_weight
+            else:
+                reward += 0 * space_weight
+        else:
+            reward += 0 * space_weight
         #print(f"the reward is {reward}")
         #if reward> 0:
         #    print_top(game)
@@ -51,8 +76,6 @@ class RewardEngine():
     #first only this function to test if the nn can atleast do leagal moves
     @staticmethod
     def did_an_action_do_something(previous_state:np.ndarray, current_state:np.ndarray)->bool:
-        a_card_opened_or_closed: bool = False
-
         if np.array_equal(current_state, previous_state):
             return False
 
@@ -76,31 +99,35 @@ class RewardEngine():
         return False
     @staticmethod
     def card_fromplayer_toboard(game:Game, previous_state:np.ndarray, current_state:np.ndarray)->bool:
-        player1_cards_changed: bool = not np.array_equal(current_state[0:156], previous_state[0:156])
-        player2_cards_changed: bool = not np.array_equal(current_state[156:312], previous_state[156:312])
-        side_cards_changed: bool = not np.array_equal(current_state[312:728], previous_state[312:728])
-
-        if game.current_player is not None and game.current_player.player_number == 1:
+        if game.current_player is None:
+            return False
+        player_number = game.current_player.player_number
+        if player_number == 1:
+            player1_cards_changed: bool = not np.array_equal(current_state[0:156], previous_state[0:156])
+            side_cards_changed: bool = not np.array_equal(current_state[312:728], previous_state[312:728])
             if player1_cards_changed and side_cards_changed:
                 return True
-
-        if game.current_player is not None and game.current_player.player_number == 2:
+        elif player_number == 2:
+            player2_cards_changed: bool = not np.array_equal(current_state[156:312], previous_state[156:312])
+            side_cards_changed: bool = not np.array_equal(current_state[312:728], previous_state[312:728])
             if player2_cards_changed and side_cards_changed:
                 return True
         return False
 
     @staticmethod
     def did_end_move(game:Game, previous_state:np.ndarray, current_state:np.ndarray) -> bool:
-        player1_put_card: bool = (np.sum(current_state[0:52]) == np.sum(previous_state[0:52]) - 1)
-        player2_put_card: bool = (np.sum(current_state[156:208]) == np.sum(previous_state[156:208]) - 1)
+        if game.current_player is None:
+            return False
+        player_number = game.current_player.player_number
         #wenn der Spielerhaufen um eine karte weniger hat als letzen spielzug
-        player1_stock_got_card: bool = (np.sum(current_state[52:104]) + 1 == np.sum(previous_state[52:104]))
-        player2_stock_got_card: bool = (np.sum(current_state[208:260]) + 1 == np.sum(previous_state[208:260]))
-
-        if game.current_player is not None and game.current_player.player_number ==1:
+        if player_number == 1:
+            player1_put_card: bool = (np.count_nonzero(current_state[0:52]) == np.count_nonzero(previous_state[0:52]) - 1)
+            player1_stock_got_card: bool = (np.count_nonzero(current_state[52:104]) + 1 == np.count_nonzero(previous_state[52:104]))
             if player1_put_card and player1_stock_got_card:
                 return True
-        if game.current_player is not None and game.current_player.player_number ==2:
+        elif player_number == 2:
+            player2_put_card: bool = (np.count_nonzero(current_state[156:208]) == np.count_nonzero(previous_state[156:208]) - 1)
+            player2_stock_got_card: bool = (np.count_nonzero(current_state[208:260]) + 1 == np.count_nonzero(previous_state[208:260]))
             if player2_put_card and player2_stock_got_card:
                 return True
         return False
@@ -111,8 +138,9 @@ class RewardEngine():
         # Counts all the all bits. if there are no bit meaning no cards it will be counted as one free space
         x: int = 312
         count_of_spaces: int = 0
+        side_bits = state[x:x+416].tobytes()
         for i in range(0,8):
-            if np.sum(state[x+i*52:x+(i+1)*52])==0:
+            if side_bits[i*52:(i+1)*52].count(0) == 52:
                 count_of_spaces +=1
         return count_of_spaces
     @staticmethod
