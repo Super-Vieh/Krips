@@ -1,0 +1,323 @@
+import os
+
+import torch as T
+
+
+class CompiledEngine:
+    def __init__(self, nn, precision, loss_spec, gamma: float, n_steps: int) -> None:
+        self.nn = nn
+        self.precision = precision
+        self.loss_spec = loss_spec
+        self.gamma = gamma
+        self.n_steps = n_steps
+        self._compiled_forward_cache: dict[tuple[int, ...], object] = {}
+        self._shape_call_counts: dict[tuple[int, ...], int] = {}
+        self._compiled_loss_cache: dict[tuple[int, ...], object] = {}
+        self._loss_call_counts: dict[tuple[int, ...], int] = {}
+        self._compiled_disabled: bool = False
+
+    def _prepare_env(self) -> None:
+        include = os.path.expanduser("~/.local/include")
+        library = os.path.expanduser("~/.local/lib")
+        if os.path.isdir(include) and "CPATH" not in os.environ:
+            os.environ["CPATH"] = include
+        if os.path.isdir(library) and "LIBRARY_PATH" not in os.environ:
+            os.environ["LIBRARY_PATH"] = library
+
+    def can_share_obs_embedding(self, forward_nn) -> bool:
+        obs_embedding = getattr(forward_nn, "obs_embedding", None)
+        linear = getattr(obs_embedding, "observation_embedding", None)
+        return (
+            hasattr(forward_nn, "encode_observations")
+            and not getattr(forward_nn, "discrete", True)
+            and getattr(forward_nn, "bag_size", 0) == 0
+            and isinstance(linear, T.nn.Linear)
+            and linear.bias is not None
+        )
+
+    def forward_pair_shared_embedding(
+        self,
+        forward_nn,
+        observations: T.Tensor,
+        actions: T.Tensor,
+        next_observations: T.Tensor,
+        next_actions: T.Tensor,
+    ) -> tuple[T.Tensor, T.Tensor]:
+        obs_embed = forward_nn.encode_observations(observations)
+        with T.no_grad():
+            obs_bias = forward_nn.obs_embedding.observation_embedding.bias
+            seq_len = obs_embed.size(1)
+            shift = self.n_steps
+            if shift < seq_len:
+                next_obs_embed = T.cat(
+                    (
+                        obs_embed[:, shift:],
+                        obs_bias.view(1, 1, -1).expand(
+                            observations.size(0), shift, -1
+                        ),
+                    ),
+                    dim=1,
+                )
+            else:
+                next_obs_embed = obs_bias.view(1, 1, -1).expand(
+                    observations.size(0), seq_len, -1
+                )
+        q_values = forward_nn(
+            observations, actions, precomputed_obs_embedding=obs_embed
+        )
+        with T.no_grad():
+            online_next_q = forward_nn(
+                next_observations,
+                next_actions,
+                precomputed_obs_embedding=next_obs_embed,
+            )
+        return q_values, online_next_q
+
+    def forward_pair(
+        self,
+        forward_nn,
+        observations: T.Tensor,
+        actions: T.Tensor,
+        next_observations: T.Tensor,
+        next_actions: T.Tensor,
+        share_obs_embedding: bool,
+    ) -> tuple[T.Tensor, T.Tensor]:
+        amp = self.precision.amp_nn
+        if amp is None or self._compiled_disabled:
+            if share_obs_embedding and self.can_share_obs_embedding(forward_nn):
+                return self.forward_pair_shared_embedding(
+                    forward_nn,
+                    observations,
+                    actions,
+                    next_observations,
+                    next_actions,
+                )
+            q_values = forward_nn(observations, actions)
+            with T.no_grad():
+                online_next_q = forward_nn(next_observations, next_actions)
+            return q_values, online_next_q
+        use_shared_key = int(
+            share_obs_embedding and self.can_share_obs_embedding(forward_nn)
+        )
+        key = (observations.shape[0], observations.shape[1], use_shared_key)
+        entry = self._compiled_forward_cache.get(key)
+        if entry is None:
+            count = self._shape_call_counts.get(key, 0) + 1
+            self._shape_call_counts[key] = count
+            if count >= 64 and len(self._compiled_forward_cache) < 4:
+                try:
+                    self._prepare_env()
+                    amp = self.precision.amp_nn
+                    use_shared_obs = bool(use_shared_key)
+                    shift = self.n_steps
+
+                    def pair_function(obs, acts, next_obs, next_acts):
+                        if use_shared_obs:
+                            obs_embed = amp.encode_observations(obs)
+                            with T.no_grad():
+                                obs_bias = (
+                                    amp.obs_embedding.observation_embedding.bias
+                                )
+                                seq_len = obs.size(1)
+                                if shift < seq_len:
+                                    next_obs_embed = T.cat(
+                                        (
+                                            obs_embed[:, shift:],
+                                            obs_bias.view(1, 1, -1).expand(
+                                                obs.size(0), shift, -1
+                                            ),
+                                        ),
+                                        dim=1,
+                                    )
+                                else:
+                                    next_obs_embed = obs_bias.view(
+                                        1, 1, -1
+                                    ).expand(obs.size(0), seq_len, -1)
+                            q = amp(obs, acts, precomputed_obs_embedding=obs_embed)
+                            with T.no_grad():
+                                next_q = amp(
+                                    next_obs,
+                                    next_acts,
+                                    precomputed_obs_embedding=next_obs_embed,
+                                )
+                            return q, next_q
+                        q = amp(obs, acts)
+                        with T.no_grad():
+                            next_q = amp(next_obs, next_acts)
+                        return q, next_q
+
+                    entry = T.compile(pair_function, dynamic=False)
+                except Exception:
+                    entry = False
+                    self._compiled_disabled = True
+                self._compiled_forward_cache[key] = entry
+            else:
+                entry = False
+        if entry:
+            try:
+                return entry(
+                    observations,
+                    actions,
+                    next_observations,
+                    next_actions,
+                )
+            except Exception:
+                self._compiled_forward_cache[key] = False
+                self._compiled_disabled = True
+        if use_shared_key and self.can_share_obs_embedding(forward_nn):
+            return self.forward_pair_shared_embedding(
+                forward_nn,
+                observations,
+                actions,
+                next_observations,
+                next_actions,
+            )
+        q_values = forward_nn(observations, actions)
+        with T.no_grad():
+            online_next_q = forward_nn(next_observations, next_actions)
+        return q_values, online_next_q
+
+    def try_loss(
+        self,
+        observations: T.Tensor,
+        actions: T.Tensor,
+        next_observations: T.Tensor,
+        next_actions: T.Tensor,
+        next_legal_mask: T.Tensor,
+        aux: T.Tensor,
+        lengths: T.Tensor,
+        slots: T.Tensor,
+        target_cache: T.Tensor,
+        full_mask: bool,
+    ) -> T.Tensor | None:
+        if self._compiled_disabled:
+            return None
+        key = (
+            observations.shape[0],
+            observations.shape[1],
+            target_cache.shape[0],
+            target_cache.shape[1],
+            target_cache.shape[2],
+            int(full_mask),
+            id(self.loss_spec),
+        )
+        entry = self._compiled_loss_cache.get(key)
+        if entry is None:
+            count = self._loss_call_counts.get(key, 0) + 1
+            self._loss_call_counts[key] = count
+            if count >= 64 and len(self._compiled_loss_cache) < 8:
+                try:
+                    self._prepare_env()
+                    amp = self.precision.amp_nn
+                    loss_spec = self.loss_spec
+                    gamma_n = self.gamma ** self.n_steps
+                    shift = self.n_steps
+                    master_dtype = self.nn.ffn[0].weight.dtype
+                    action_count = self.nn.ffn[-1].out_features
+                    use_shared_obs = self.can_share_obs_embedding(amp)
+
+                    use_full_mask = full_mask
+
+                    def loss_function(
+                        obs,
+                        acts,
+                        next_obs,
+                        next_acts,
+                        legal,
+                        aux_t,
+                        lengths_t,
+                        slots_t,
+                        cache,
+                    ):
+                        seq_len = obs.size(1)
+                        if use_shared_obs:
+                            obs_embed = amp.encode_observations(obs)
+                            with T.no_grad():
+                                obs_bias = (
+                                    amp.obs_embedding.observation_embedding.bias
+                                )
+                                if shift < seq_len:
+                                    next_obs_embed = T.cat(
+                                        (
+                                            obs_embed[:, shift:],
+                                            obs_bias.view(1, 1, -1).expand(
+                                                obs.size(0), shift, -1
+                                            ),
+                                        ),
+                                        dim=1,
+                                    )
+                                else:
+                                    next_obs_embed = obs_bias.view(1, 1, -1).expand(
+                                        obs.size(0), seq_len, -1
+                                    )
+                            q_values = amp(
+                                obs, acts, precomputed_obs_embedding=obs_embed
+                            )
+                            with T.no_grad():
+                                online_next_q = amp(
+                                    next_obs,
+                                    next_acts,
+                                    precomputed_obs_embedding=next_obs_embed,
+                                )
+                        else:
+                            q_values = amp(obs, acts)
+                            with T.no_grad():
+                                online_next_q = amp(next_obs, next_acts)
+                        q_selected = q_values.gather(-1, acts).squeeze(-1)
+                        if q_selected.dtype != master_dtype:
+                            q_selected = q_selected.to(master_dtype)
+                        with T.no_grad():
+                            argmax = loss_spec.select_next_actions(
+                                online_next_q, legal
+                            )
+                            positions = T.arange(seq_len, device=obs.device)
+                            flat = (
+                                slots_t.unsqueeze(1)
+                                * (cache.size(1) * action_count)
+                                + positions.unsqueeze(0) * action_count
+                                + argmax.squeeze(-1)
+                            )
+                            next_q = (
+                                cache.view(-1)
+                                .gather(0, flat.reshape(-1))
+                                .view(obs.size(0), seq_len)
+                            )
+                            target_values, valid_mask = loss_spec.compute_targets(
+                                next_q, legal, aux_t, master_dtype, gamma_n
+                            )
+                        loss_values = loss_spec.per_element_loss(
+                            q_selected, target_values
+                        )
+                        return loss_spec.aggregate_loss(
+                            loss_values,
+                            valid_mask,
+                            None,
+                            use_full_mask,
+                            seq_len,
+                            masked=True,
+                        )
+
+                    entry = T.compile(loss_function, dynamic=False)
+                except Exception:
+                    entry = False
+                    self._compiled_disabled = True
+                self._compiled_loss_cache[key] = entry
+            else:
+                entry = False
+        if entry:
+            try:
+                return entry(
+                    observations,
+                    actions,
+                    next_observations,
+                    next_actions,
+                    next_legal_mask,
+                    aux,
+                    lengths,
+                    slots,
+                    target_cache,
+                )
+            except Exception:
+                self._compiled_loss_cache[key] = False
+                self._compiled_disabled = True
+        return None

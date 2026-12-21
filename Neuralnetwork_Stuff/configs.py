@@ -24,7 +24,7 @@ CONFIG: dict = {
     "loss": "smooth_l1",
     "gradient_clip_norm": 1.0,
     # Environment / Reward
-    "max_episode_steps": None,
+    "max_episode_steps": 400,
     "semi_online": True,
     "n_steps": 3,
     "context_stride": None,

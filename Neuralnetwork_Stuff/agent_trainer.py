@@ -9,7 +9,7 @@ import numpy as np
 import torch as T
 
 from Klassen import Game
-from Agent import Agent, AgentDQN, AgentDoubleDQN, AgentDTQN
+from Agent import Agent, AgentDQN, AgentDoubleDQN, AgentDTQN, SequenceAgent
 from Network import DTQN, QNetwork, resolve_device
 from Neuralnetwork_Stuff import CONFIG, TensorMetricBoard
 from Gymnasium import KripsEnv,RandomBot
@@ -60,7 +60,7 @@ class AgentTrainer:
         epsilon = configs["epsilon"]
         agent: Agent = self._create_agent(configs, training=False)
         self.current_playing_agent = agent
-        uses_sequences: bool = isinstance(agent, AgentDTQN)
+        uses_sequences: bool = isinstance(agent, SequenceAgent)
         ring_selection: bool = (
             uses_sequences and hasattr(agent, "init_selection_cache")
         )
@@ -168,35 +168,13 @@ class AgentTrainer:
             and all(game["observation"].dtype == np.int8 for game in active)
         )
         if pipeline:
-            half = len(active) // 2
-            group_a = prepare_group(active[:half])
-            handle_a = launch_group(group_a) if group_a else None
-            group_b = prepare_group(active[half:])
-            actions_a = (
-                agent.finish_action_ring(handle_a)
-                if handle_a is not None
-                else []
+            self._run_pipelined_collection(
+                agent,
+                active,
+                prepare_group,
+                launch_group,
+                advance_and_prepare_group,
             )
-            handle_b = launch_group(group_b) if group_b else None
-            while handle_b is not None:
-                if group_a:
-                    group_a = advance_and_prepare_group(group_a, actions_a)
-                actions_b = agent.finish_action_ring(handle_b)
-                handle_a = launch_group(group_a) if group_a else None
-                if group_b:
-                    group_b = advance_and_prepare_group(group_b, actions_b)
-                actions_a = (
-                    agent.finish_action_ring(handle_a)
-                    if handle_a is not None
-                    else []
-                )
-                handle_b = launch_group(group_b) if group_b else None
-            while group_a:
-                group_a = advance_and_prepare_group(group_a, actions_a)
-                if not group_a:
-                    break
-                handle_a = launch_group(group_a)
-                actions_a = agent.finish_action_ring(handle_a)
             groups_done = True
         else:
             groups_done = False
@@ -212,24 +190,9 @@ class AgentTrainer:
 
             agent_games = [game for game in active if not game["done"]]
             if agent_games:
-                used_ring = False
-                if ring_selection:
-                    obs_np = np.stack(
-                        [game["observation"] for game in agent_games]
-                    )
-                    if obs_np.dtype == np.int8:
-                        actions = agent.select_action_ring(
-                            [game["ring_index"] for game in agent_games],
-                            obs_np,
-                            [game["legal_actions"] for game in agent_games],
-                            epsilon,
-                        )
-                        used_ring = True
-                if not used_ring:
-                    selection_batch = self._selection_batch(
-                        agent_games, uses_sequences
-                    )
-                    actions = agent.select_action(selection_batch, epsilon)
+                actions = self._select_actions_for_games(
+                    agent, agent_games, epsilon, uses_sequences, ring_selection
+                )
                 for game, action in zip(agent_games, actions):
                     advance(game, 1, game["agent_off_turn"], action)
 
@@ -241,6 +204,64 @@ class AgentTrainer:
             active = [game for game in active if not game["done"]]
 
         return self.history_buffer
+
+    def _run_pipelined_collection(
+        self,
+        agent,
+        active: list[dict],
+        prepare_group,
+        launch_group,
+        advance_and_prepare_group,
+    ) -> None:
+        half = len(active) // 2
+        group_a = prepare_group(active[:half])
+        handle_a = launch_group(group_a) if group_a else None
+        group_b = prepare_group(active[half:])
+        actions_a = (
+            agent.finish_action_ring(handle_a)
+            if handle_a is not None
+            else []
+        )
+        handle_b = launch_group(group_b) if group_b else None
+        while handle_b is not None:
+            if group_a:
+                group_a = advance_and_prepare_group(group_a, actions_a)
+            actions_b = agent.finish_action_ring(handle_b)
+            handle_a = launch_group(group_a) if group_a else None
+            if group_b:
+                group_b = advance_and_prepare_group(group_b, actions_b)
+            actions_a = (
+                agent.finish_action_ring(handle_a)
+                if handle_a is not None
+                else []
+            )
+            handle_b = launch_group(group_b) if group_b else None
+        while group_a:
+            group_a = advance_and_prepare_group(group_a, actions_a)
+            if not group_a:
+                break
+            handle_a = launch_group(group_a)
+            actions_a = agent.finish_action_ring(handle_a)
+
+    def _select_actions_for_games(
+        self,
+        agent,
+        agent_games: list[dict],
+        epsilon: float,
+        uses_sequences: bool,
+        ring_selection: bool,
+    ) -> list[int]:
+        if ring_selection:
+            obs_np = np.stack([game["observation"] for game in agent_games])
+            if obs_np.dtype == np.int8:
+                return agent.select_action_ring(
+                    [game["ring_index"] for game in agent_games],
+                    obs_np,
+                    [game["legal_actions"] for game in agent_games],
+                    epsilon,
+                )
+        selection_batch = self._selection_batch(agent_games, uses_sequences)
+        return agent.select_action(selection_batch, epsilon)
 
     def _split_dtqn_windows(
         self,
@@ -262,7 +283,7 @@ class AgentTrainer:
 
     def _dtqn_sequences(
         self,
-        agent: AgentDTQN,
+        agent: SequenceAgent,
         episodes: list[Episode],
         configs: dict,
     ) -> list[dict]:
@@ -384,7 +405,7 @@ class AgentTrainer:
         if agent is None:
             agent = self._create_agent(configs, training=True)
         self.current_playing_agent = agent
-        uses_sequences: bool = isinstance(agent, AgentDTQN)
+        uses_sequences: bool = isinstance(agent, SequenceAgent)
 
         episodes: list[Episode] = self.episode_service.history
         transitions: list[Transition] | list[list[Transition]] | list[dict]
@@ -407,7 +428,7 @@ class AgentTrainer:
         reserve_caches = getattr(agent, "reserve_caches", None)
         if callable(reserve_caches) and uses_sequences:
             reset_cache = getattr(agent, "reset_sequence_cache", None)
-            if callable(reset_cache) and agent._slot_counter > max(
+            if callable(reset_cache) and agent.sequence_slot_count > max(
                 1024, 2 * len(transitions)
             ):
                 reset_cache()
@@ -423,7 +444,7 @@ class AgentTrainer:
         window_losses: list[float] = []
         window_new = 0
         window_total = 0
-        if isinstance(agent, AgentDTQN):
+        if uses_sequences:
             total_loss_tensor = None
             for update in range(updates):
                 batch = random.sample(
@@ -534,36 +555,48 @@ class AgentTrainer:
 
     def _create_agent(self, configs: dict, training: bool) -> Agent:
         agent_class = self._get_agent_class(configs)
+        if issubclass(agent_class, AgentDTQN):
+            return self._build_sequence_agent(agent_class, configs, training)
         file_path = configs["target_nn_file_path"] if training else configs["nn_file_path"]
         target_network: QNetwork | DTQN | None
-        if issubclass(agent_class, AgentDTQN):
-            network = self._load_dtqn(file_path, configs)
-            target_network = self._create_dtqn(configs) if training else None
-            dtqn_config = configs.get("dtqn", {})
-            agent: Agent = agent_class(
-                network,
-                target_nn=target_network,
-                learning_rate=dtqn_config.get("learning_rate", 0.0003),
-                gamma=dtqn_config.get("gamma", 0.99),
-                history=dtqn_config.get("history", 50),
-                gradient_clip_norm=configs["gradient_clip_norm"],
-                target_update_frequency=dtqn_config.get(
-                    "target_update_frequency", configs.get("target_update_every", 10_000)
-                ),
-                n_steps=dtqn_config.get(
-                    "n_steps", configs.get("n_steps", 1)
-                ),
-                loss=configs.get("loss", "mse"),
-            )
-        else:
-            network = self.load_nn(file_path, configs)
-            target_network = self._create_nn(file_path, configs) if training else None
-            agent = agent_class(
-                network,
-                target_nn=target_network,
-                loss=configs["loss"],
-                gradient_clip_norm=configs["gradient_clip_norm"],
-            )
+        network = self.load_nn(file_path, configs)
+        target_network = self._create_nn(file_path, configs) if training else None
+        agent = agent_class(
+            network,
+            target_nn=target_network,
+            loss=configs["loss"],
+            gradient_clip_norm=configs["gradient_clip_norm"],
+        )
+        if training and target_network is not None:
+            agent.sync_target()# target network gets created
+            target_network.requires_grad_(False)
+        return agent
+
+    def _build_sequence_agent(
+        self,
+        agent_class: type[Agent],
+        configs: dict,
+        training: bool,
+    ) -> Agent:
+        file_path = configs["target_nn_file_path"] if training else configs["nn_file_path"]
+        network = self._load_dtqn(file_path, configs)
+        target_network = self._create_dtqn(configs) if training else None
+        dtqn_config = configs.get("dtqn", {})
+        agent: Agent = agent_class(
+            network,
+            target_nn=target_network,
+            learning_rate=dtqn_config.get("learning_rate", 0.0003),
+            gamma=dtqn_config.get("gamma", 0.99),
+            history=dtqn_config.get("history", 50),
+            gradient_clip_norm=configs["gradient_clip_norm"],
+            target_update_frequency=dtqn_config.get(
+                "target_update_frequency", configs.get("target_update_every", 10_000)
+            ),
+            n_steps=dtqn_config.get(
+                "n_steps", configs.get("n_steps", 1)
+            ),
+            loss=configs.get("loss", "mse"),
+        )
         if training and target_network is not None:
             agent.sync_target()# target network gets created
             target_network.requires_grad_(False)
