@@ -455,7 +455,16 @@ class AgentTrainer:
 
     def run_agent_batched(self, configs: dict = CONFIG):
         batch_size: int = configs["collection_batch_size"]
-        vectorized_requested = bool(configs.get("vectorized_collection", False))
+        vectorized_setting = configs.get("vectorized_collection", False)
+        if (
+            isinstance(vectorized_setting, str)
+            and vectorized_setting.strip().lower() == "auto"
+        ):
+            vectorized_requested = (
+                resolve_device(configs.get("device", "auto")).type == "cuda"
+            )
+        else:
+            vectorized_requested = bool(vectorized_setting)
         vectorized_min_batch = int(
             configs.get("vectorized_min_batch_size", 256)
         )
@@ -918,7 +927,7 @@ class AgentTrainer:
         if updates <= 0:
             return None
         log_every = max(1, int(configs.get("log_every", 50)))
-        window_losses: list[float] = []
+        window_losses: list = []
         window_new = 0
         window_total = 0
         if uses_sequences:
@@ -953,8 +962,7 @@ class AgentTrainer:
                     if total_loss_tensor is None
                     else total_loss_tensor + detached
                 )
-                loss_value = float(detached.item())
-                window_losses.append(loss_value)
+                window_losses.append(detached)
                 aux_metrics = getattr(agent, "last_aux_metrics", None)
                 if aux_metrics:
                     for aux_key, aux_value in aux_metrics.items():
@@ -984,13 +992,14 @@ class AgentTrainer:
                     window_total += len(batch)
                 self.update_step += 1
                 if self.update_step % log_every == 0:
+                    window_values = T.stack(window_losses).cpu().tolist()
                     self.tensorboard.log_train(
                         self.update_step,
-                        loss_value,
+                        float(window_values[-1]),
                         mean_loss=float(
-                            sum(window_losses) / len(window_losses)
+                            sum(window_values) / len(window_values)
                         ),
-                        max_loss=float(max(window_losses)),
+                        max_loss=float(max(window_values)),
                         new_fraction=(
                             window_new / window_total
                             if window_total > 0

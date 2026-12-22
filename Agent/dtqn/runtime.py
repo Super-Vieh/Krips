@@ -52,8 +52,34 @@ class PrecisionBridge:
     def transfer_master_grads(self) -> None:
         if self._amp_nn is None:
             return
+        parameters = list(self.nn.parameters())
+        device = next(self.nn.parameters()).device
+        if device.type == "cuda":
+            copy_dst = []
+            copy_src = []
+            assignments = []
+            for parameter, amp_parameter, buffer in zip(
+                parameters,
+                self._amp_parameters,
+                self._master_grad_buffers,
+            ):
+                grad = amp_parameter.grad
+                if grad is None:
+                    continue
+                if buffer is not None:
+                    copy_dst.append(buffer)
+                    copy_src.append(grad)
+                    assignments.append((parameter, buffer))
+                else:
+                    assignments.append((parameter, grad.to(T.float32)))
+                amp_parameter.grad = None
+            if copy_dst:
+                T._foreach_copy_(copy_dst, copy_src)
+            for parameter, grad in assignments:
+                parameter.grad = grad
+            return
         for index, (parameter, amp_parameter) in enumerate(
-            zip(self.nn.parameters(), self._amp_parameters)
+            zip(parameters, self._amp_parameters)
         ):
             if amp_parameter.grad is None:
                 continue
@@ -69,6 +95,12 @@ class PrecisionBridge:
         if self._amp_nn is None:
             return
         with T.no_grad():
+            device = next(self.nn.parameters()).device
+            if device.type == "cuda":
+                T._foreach_copy_(
+                    self._amp_parameters, list(self.nn.parameters())
+                )
+                return
             for parameter, amp_parameter in zip(
                 self.nn.parameters(), self._amp_parameters
             ):
@@ -78,6 +110,12 @@ class PrecisionBridge:
         if self._amp_nn is None:
             return
         with T.no_grad():
+            device = next(self.nn.parameters()).device
+            if device.type == "cuda":
+                T._foreach_copy_(
+                    self._amp_parameters, list(self.nn.parameters())
+                )
+                return
             for parameter, amp_parameter in zip(
                 self.nn.parameters(), self._amp_parameters
             ):
@@ -117,7 +155,6 @@ class AsyncFiniteGuard:
                 continue
             value = bool(entry["pin_np"][0])
             entry["pending"] = False
-            entry["event"] = None
             if not value:
                 raise RuntimeError("Non-finite gradient norm")
 
@@ -142,13 +179,14 @@ class AsyncFiniteGuard:
             entry = ring[self._cursor % len(ring)]
             self._cursor += 1
         entry["pin"].copy_(finite.reshape(1), non_blocking=True)
+        event = entry["event"]
+        if event is None:
+            event = T.cuda.Event() if device.type == "cuda" else T.xpu.Event()
+            entry["event"] = event
         if device.type == "cuda":
-            event = T.cuda.Event()
             event.record(T.cuda.current_stream(device))
         else:
-            event = T.xpu.Event()
             event.record(T.xpu.current_stream(device))
-        entry["event"] = event
         entry["pending"] = True
 
     def flush(self) -> None:

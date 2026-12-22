@@ -169,14 +169,16 @@ class BatchStore:
         else:
             T.xpu.current_stream(device).synchronize()
 
-    def _record_event(self, device: T.device):
+    def _create_event(self, device: T.device):
         if device.type == "cuda":
-            event = T.cuda.Event()
+            return T.cuda.Event()
+        return T.xpu.Event()
+
+    def _record_event(self, event, device: T.device) -> None:
+        if device.type == "cuda":
             event.record(T.cuda.current_stream(device))
         else:
-            event = T.xpu.Event()
             event.record(T.xpu.current_stream(device))
-        return event
 
     def reset(self) -> None:
         device = next(self.nn.parameters()).device
@@ -376,7 +378,11 @@ class BatchStore:
             event.synchronize()
         slot["pin_np"][:count] = values
         slot["dev"][:count].copy_(slot["pin"][:count], non_blocking=True)
-        slot["event"] = self._record_event(device)
+        event = slot["event"]
+        if event is None:
+            event = self._create_event(device)
+            slot["event"] = event
+        self._record_event(event, device)
         return slot["dev"][:count]
 
     def _stage_pending(
@@ -578,7 +584,11 @@ class BatchStore:
             dev["aux_unseen"][:count].copy_(
                 slot["aux_unseen_pin"][:count], non_blocking=True
             )
-        slot["event"] = self._record_event(device)
+        event = slot["event"]
+        if event is None:
+            event = self._create_event(device)
+            slot["event"] = event
+        self._record_event(event, device)
         pending_slots = self._slots_to_device(slots_np)
         self._dev_obs.index_copy_(0, pending_slots, dev["obs"][:count])
         self._dev_actions.index_copy_(0, pending_slots, dev["actions"][:count])
