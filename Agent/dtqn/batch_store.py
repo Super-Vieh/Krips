@@ -14,12 +14,15 @@ class BatchTensors:
     slots: T.Tensor | None = None
     max_len: int = 0
     compact: bool = True
+    aux_card_slots: T.Tensor | None = None
+    aux_card_unseen: T.Tensor | None = None
 
 
 class BatchStore:
     def __init__(self, nn, target_nn, n_steps: int) -> None:
         self.nn = nn
         self.target_nn = target_nn
+        self.target_evaluator = None
         self.n_steps = n_steps
         self._cache_owner = object()
         self._slot_counter: int = 0
@@ -172,6 +175,10 @@ class BatchStore:
                 aux,
                 slots,
             ) = self._build_compact_batch(sequences)
+            max_len = observations.size(1)
+            card_slots, card_unseen = self._build_aux_card_tensors(
+                sequences, max_len, observations.device
+            )
             return BatchTensors(
                 observations=observations,
                 actions=actions,
@@ -179,19 +186,61 @@ class BatchStore:
                 next_legal_mask=next_legal_mask,
                 aux=aux,
                 slots=slots,
-                max_len=observations.size(1),
+                max_len=max_len,
                 compact=True,
+                aux_card_slots=card_slots,
+                aux_card_unseen=card_unseen,
             )
         device = next(self.nn.parameters()).device
         observations, actions, lengths = self._build_batch_cached(sequences)
         max_len = observations.size(1)
         lengths_t = T.as_tensor(lengths, dtype=T.long, device=device)
+        card_slots, card_unseen = self._build_aux_card_tensors(
+            sequences, max_len, device
+        )
         return BatchTensors(
             observations=observations,
             actions=actions,
             lengths=lengths_t,
             max_len=max_len,
             compact=False,
+            aux_card_slots=card_slots,
+            aux_card_unseen=card_unseen,
+        )
+
+    def _build_aux_card_tensors(self, sequences, max_len, device):
+        active = [
+            sequence
+            for sequence in sequences
+            if sequence.get("aux_card_slots") is not None
+        ]
+        if not active:
+            return None, None
+        slot_width = max(
+            sequence["aux_card_slots"].shape[1] for sequence in active
+        )
+        if slot_width <= 0:
+            return None, None
+        slots_np = np.full(
+            (len(sequences), max_len, slot_width), -2, dtype=np.int8
+        )
+        unseen_np = np.zeros((len(sequences), max_len, 52), dtype=np.int8)
+        for row, sequence in enumerate(sequences):
+            card_slots = sequence.get("aux_card_slots")
+            card_unseen = sequence.get("aux_card_unseen")
+            if card_slots is None:
+                continue
+            length = min(sequence["length"], max_len)
+            width = min(card_slots.shape[1], slot_width)
+            slots_np[row, :length, :width] = card_slots[:length, :width]
+            if card_unseen is not None:
+                unseen_width = min(card_unseen.shape[1], 52)
+                unseen_np[row, :length, :unseen_width] = card_unseen[
+                    :length, :unseen_width
+                ]
+        return (
+            T.as_tensor(slots_np, dtype=T.int8, device=device),
+            T.as_tensor(unseen_np, dtype=T.int8, device=device),
         )
 
     def next_states(
@@ -531,6 +580,15 @@ class BatchStore:
         lengths_t = self._dev_lengths.index_select(0, slots)
         return observations, actions, lengths_t, next_legal_mask, aux, slots
 
+    def _target_forward(
+        self,
+        observations: T.Tensor,
+        actions: T.Tensor,
+    ) -> T.Tensor:
+        if self.target_evaluator is not None:
+            return self.target_evaluator(observations, actions)
+        return self.target_nn(observations, actions)
+
     def fill_target_cache(
         self,
         sequences: list[dict],
@@ -591,7 +649,7 @@ class BatchStore:
                 missing_obs, missing_actions = self._build_next_batch_cached(
                     missing
                 )
-            target_q = self.target_nn(missing_obs, missing_actions)
+            target_q = self._target_forward(missing_obs, missing_actions)
             required_slots = self._slot_counter
             required_len = max(max_len, target_q.size(1))
             if (
@@ -672,7 +730,7 @@ class BatchStore:
                     missing.append(sequence)
         if missing:
             missing_obs, missing_actions = self._build_next_batch_cached(missing)
-            target_q = self.target_nn(missing_obs, missing_actions)
+            target_q = self._target_forward(missing_obs, missing_actions)
             for row, sequence in enumerate(missing):
                 sequence["target_q"] = target_q[row, : sequence["length"]].detach()
                 sequence["target_version"] = self.target_version

@@ -83,6 +83,16 @@ class CompiledEngine:
         share_obs_embedding: bool,
     ) -> tuple[T.Tensor, T.Tensor]:
         amp = self.precision.amp_nn
+        if getattr(forward_nn, "use_attention_entropy", False) or getattr(
+            forward_nn, "aux_card_task", False
+        ):
+            return self.forward_pair_with_extras(
+                forward_nn,
+                observations,
+                actions,
+                next_observations,
+                next_actions,
+            )[:2]
         if amp is None or self._compiled_disabled:
             if share_obs_embedding and self.can_share_obs_embedding(forward_nn):
                 return self.forward_pair_shared_embedding(
@@ -176,6 +186,63 @@ class CompiledEngine:
         with T.no_grad():
             online_next_q = forward_nn(next_observations, next_actions)
         return q_values, online_next_q
+
+    def forward_pair_with_extras(
+        self,
+        forward_nn,
+        observations: T.Tensor,
+        actions: T.Tensor,
+        next_observations: T.Tensor,
+        next_actions: T.Tensor,
+        valid_lengths: T.Tensor | None = None,
+        capture_attention: bool = False,
+    ) -> tuple[T.Tensor, T.Tensor, dict]:
+        share = self.can_share_obs_embedding(forward_nn)
+        if share:
+            obs_embed = forward_nn.encode_observations(observations)
+            with T.no_grad():
+                obs_bias = forward_nn.obs_embedding.observation_embedding.bias
+                seq_len = obs_embed.size(1)
+                shift = self.n_steps
+                if shift < seq_len:
+                    next_obs_embed = T.cat(
+                        (
+                            obs_embed[:, shift:],
+                            obs_bias.view(1, 1, -1).expand(
+                                observations.size(0), shift, -1
+                            ),
+                        ),
+                        dim=1,
+                    )
+                else:
+                    next_obs_embed = obs_bias.view(1, 1, -1).expand(
+                        observations.size(0), seq_len, -1
+                    )
+            q_values, extras = forward_nn(
+                observations,
+                actions,
+                precomputed_obs_embedding=obs_embed,
+                return_extras=True,
+                capture_attention=capture_attention,
+                valid_lengths=valid_lengths,
+            )
+            with T.no_grad():
+                online_next_q = forward_nn(
+                    next_observations,
+                    next_actions,
+                    precomputed_obs_embedding=next_obs_embed,
+                )
+            return q_values, online_next_q, extras
+        q_values, extras = forward_nn(
+            observations,
+            actions,
+            return_extras=True,
+            capture_attention=capture_attention,
+            valid_lengths=valid_lengths,
+        )
+        with T.no_grad():
+            online_next_q = forward_nn(next_observations, next_actions)
+        return q_values, online_next_q, extras
 
     def try_loss(
         self,

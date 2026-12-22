@@ -21,7 +21,8 @@ class Episode:
                     reward: float,
                     terminated: bool,
                     truncated: bool,
-                    move_number: int):
+                    move_number: int,
+                    aux_card_belief=None):
         if self._finalized:
             raise RuntimeError(f"Episode {self.episode_id} is finalized; no further steps allowed")
         if (
@@ -54,6 +55,7 @@ class Episode:
                 actor,
                 off_turn,
                 move_number,
+                aux_card_belief,
             )
         )
     def finalize_episode(self,player_one_outcome:str,player_two_outcome:str,terminal_win,terminal_draw,gamma):
@@ -124,6 +126,7 @@ class Episode:
                     truncated,
                     current.player_number,
                     current.off_turn,
+                    current.aux_card_belief,
                 )
             )
             next_by_player[current.player_number] = current
@@ -184,5 +187,6 @@ class Episode:
                 player_number,
                 True,
                 last_state.move_number + 1,
+                last_state.aux_card_belief,
             )
         )

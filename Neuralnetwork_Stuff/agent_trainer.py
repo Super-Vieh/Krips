@@ -10,6 +10,7 @@ import torch as T
 
 from Klassen import Game
 from Agent import Agent, AgentDQN, AgentDoubleDQN, AgentDTQN, SequenceAgent
+from Agent.dtqn import build_card_belief, update_known_cards
 from Network import DTQN, QNetwork, resolve_device
 from Neuralnetwork_Stuff import CONFIG, TensorMetricBoard
 from Gymnasium import KripsEnv,RandomBot
@@ -68,6 +69,10 @@ class AgentTrainer:
             agent.init_selection_cache(batch_size)
 
         first_episode_number = self.episode_service.next_episode_id()
+        dtqn_config = configs.get("dtqn", {})
+        aux_card_enabled = bool(dtqn_config.get("aux_card_task", False))
+        aux_card_stock_depth = int(dtqn_config.get("aux_card_stock_depth", 35))
+        aux_card_reserve_depth = int(dtqn_config.get("aux_card_reserve_depth", 13))
 
         history_len = getattr(agent.nn, "history_len", 50) if uses_sequences else 0
         active: list[dict] = []
@@ -96,12 +101,23 @@ class AgentTrainer:
                     else None
                 ),
                 "ring_index": index,
+                "known_cards": {},
             })
 
         def advance(game: dict, actor: int, off_turn: bool, action: int) -> None:
+            aux_card_belief = None
+            if aux_card_enabled and uses_sequences and actor == 1:
+                belief_game = game["env"].game
+                update_known_cards(game["known_cards"], belief_game)
+                aux_card_belief = build_card_belief(
+                    belief_game,
+                    game["known_cards"],
+                    aux_card_stock_depth,
+                    aux_card_reserve_depth,
+                )
             next_observation, done, info, move_number = self._apply_step(
                 game["env"], game["episode"], game["observation"], game["legal_actions"],
-                action, actor, off_turn, game["move_number"],
+                action, actor, off_turn, game["move_number"], aux_card_belief,
             )
             if uses_sequences and actor == 1 and game["sequence"] is not None:
                 state = game["episode"].state_history[-1]
@@ -119,6 +135,7 @@ class AgentTrainer:
                         truncated=state.truncated,
                         player_number=state.player_number,
                         off_turn=state.off_turn,
+                        aux_card_belief=state.aux_card_belief,
                     )
                 )
             game["move_number"] = move_number
@@ -263,6 +280,43 @@ class AgentTrainer:
         selection_batch = self._selection_batch(agent_games, uses_sequences)
         return agent.select_action(selection_batch, epsilon)
 
+    def _log_collection_monitoring(self, round_index: int) -> None:
+        agent = self.current_playing_agent
+        if agent is None:
+            return
+        monitor = getattr(agent, "monitor", None)
+        if monitor is None or not getattr(monitor, "enabled", False):
+            return
+        metrics = agent.pop_monitoring_metrics()
+        if metrics:
+            monitor.write_metrics(
+                self.tensorboard,
+                round_index,
+                metrics,
+                round_index=round_index,
+            )
+
+    def _probe_and_log_monitoring(
+        self,
+        agent,
+        transitions,
+        step: int,
+        probe_rng,
+    ) -> None:
+        monitor = getattr(agent, "monitor", None)
+        if monitor is None or not getattr(monitor, "enabled", False):
+            return
+        probe_method = getattr(agent, "probe_monitoring", None)
+        if not callable(probe_method) or not transitions:
+            return
+        count = min(monitor.config.probe_batch_size, len(transitions))
+        if count <= 0:
+            return
+        sample = probe_rng.sample(transitions, count)
+        metrics = probe_method(sample)
+        if metrics:
+            monitor.write_metrics(self.tensorboard, step, metrics)
+
     def _split_dtqn_windows(
         self,
         raw_sequence: list[Transition],
@@ -342,6 +396,7 @@ class AgentTrainer:
             collection_start = time.perf_counter()
             self.run_agent_batched(round_config)
             collection_end = time.perf_counter()
+            self._log_collection_monitoring(round_index)
             new_episodes = self.history_buffer.history[previous_episodes:]
             if new_episodes:
                 mean_length = sum(
@@ -446,6 +501,10 @@ class AgentTrainer:
         window_total = 0
         if uses_sequences:
             total_loss_tensor = None
+            monitor = getattr(agent, "monitor", None)
+            probe_rng = None
+            if monitor is not None and getattr(monitor, "enabled", False):
+                probe_rng = random.Random(monitor.config.probe_seed)
             for update in range(updates):
                 batch = random.sample(
                     transitions, min(configs["batch_size"], len(transitions))
@@ -489,6 +548,18 @@ class AgentTrainer:
                     window_losses = []
                     window_new = 0
                     window_total = 0
+                if (
+                    probe_rng is not None
+                    and monitor.config.probe_interval > 0
+                    and self.update_step % monitor.config.probe_interval == 0
+                ):
+                    self._probe_and_log_monitoring(
+                        agent, transitions, self.update_step, probe_rng
+                    )
+            if probe_rng is not None:
+                self._probe_and_log_monitoring(
+                    agent, transitions, self.update_step, probe_rng
+                )
             flush_finite = getattr(agent, "flush_finite_checks", None)
             if callable(flush_finite):
                 flush_finite()
@@ -596,6 +667,20 @@ class AgentTrainer:
                 "n_steps", configs.get("n_steps", 1)
             ),
             loss=configs.get("loss", "mse"),
+            aux_loss_weight=dtqn_config.get("aux_loss_weight", 0.0),
+            monitor=dtqn_config.get("monitor"),
+            window_size=dtqn_config.get("window_size", 0),
+            deep_window_size=dtqn_config.get("deep_window_size", 0),
+            deep_window_noise_std=dtqn_config.get(
+                "deep_window_noise_std", 0.05
+            ),
+            deep_window_passes=dtqn_config.get("deep_window_passes", 5),
+            deep_window_probe_batch=dtqn_config.get(
+                "deep_window_probe_batch", 64
+            ),
+            deep_window_uncertainty=dtqn_config.get(
+                "deep_window_uncertainty", True
+            ),
         )
         if training and target_network is not None:
             agent.sync_target()# target network gets created
@@ -643,6 +728,29 @@ class AgentTrainer:
             discrete=dtqn_config.get("discrete", False),
             vocab_sizes=dtqn_config.get("vocab_sizes"),
             bag_size=dtqn_config.get("bag_size", 0),
+            qk_norm=dtqn_config.get("qk_norm", "none"),
+            attention_entropy_regularization=dtqn_config.get(
+                "attention_entropy_regularization", False
+            ),
+            attention_entropy_target_fraction=dtqn_config.get(
+                "attention_entropy_target_fraction", 0.8
+            ),
+            attention_entropy_targets=dtqn_config.get(
+                "attention_entropy_targets"
+            ),
+            attention_entropy_temperature_init=dtqn_config.get(
+                "attention_entropy_temperature_init", 0.01
+            ),
+            attention_entropy_temperature_min=dtqn_config.get(
+                "attention_entropy_temperature_min", 1e-4
+            ),
+            attention_entropy_temperature_max=dtqn_config.get(
+                "attention_entropy_temperature_max", 10.0
+            ),
+            aux_card_task=dtqn_config.get("aux_card_task", False),
+            aux_card_hidden=dtqn_config.get("aux_card_hidden", 64),
+            aux_card_stock_depth=dtqn_config.get("aux_card_stock_depth", 35),
+            aux_card_reserve_depth=dtqn_config.get("aux_card_reserve_depth", 13),
         )
         return network.to(resolve_device(configs.get("device", "auto")))
 
@@ -685,6 +793,7 @@ class AgentTrainer:
                     truncated=state.truncated,
                     player_number=state.player_number,
                     off_turn=state.off_turn,
+                    aux_card_belief=state.aux_card_belief,
                 )
                 for state in game["episode"].state_history
                 if state.player_number == 1
@@ -707,12 +816,13 @@ class AgentTrainer:
         )
         return sequence
 
-    def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, actor: int, off_turn: bool, move_number: int) -> tuple:
+    def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, actor: int, off_turn: bool, move_number: int, aux_card_belief=None) -> tuple:
         next_observation, reward, terminated, truncated, info = env.step(action, off_turn)
         done: bool = terminated or truncated
         episode.add_new_state(
             observation, action, legal_actions, actor, off_turn,
             reward, terminated, truncated, move_number,
+            aux_card_belief,
         )
         return next_observation, done, info, move_number + 1
 

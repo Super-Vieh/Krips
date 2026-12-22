@@ -16,3 +16,4 @@ class Transition(NamedTuple):
     truncated:bool
     player_number: int
     off_turn: bool
+    aux_card_belief: tuple | None = None

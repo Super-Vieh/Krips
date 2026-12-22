@@ -6,6 +6,7 @@ class TensorMetricBoard:
     def __init__(self, log_dir: str = "TensorMetricBoard Logs"):
         timestamp: str = time.strftime("%Y-%m-%d_%H-%M-%S")
         file_dir: str = os.path.join(log_dir, timestamp)
+        self.file_dir: str = file_dir
         self.writer: SummaryWriter = SummaryWriter(log_dir = file_dir)
     def log_turn(self, current_move: int, made_moves: int, valid_moves: int, epsilon: float, total_reward: float, total_loss: float, reward_loss_ratio: float, valid_moves_ratio: float) -> None:
         self.writer.add_scalar('turn/made_moves', made_moves, current_move)
@@ -56,6 +57,17 @@ class TensorMetricBoard:
         self.writer.add_scalar('game/win_rate', win_rate, round_index)
         self.writer.add_scalar('game/loss_rate', loss_rate, round_index)
         self.writer.add_scalar('game/draw_rate', draw_rate, round_index)
+
+    def log_monitor(self, step: int, metrics: dict) -> None:
+        for key, value in metrics.items():
+            tag = key if key.startswith("monitor/") else f"monitor/{key}"
+            tag = tag.replace(" ", "_").replace(":", "_")
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if number == number:
+                self.writer.add_scalar(tag, number, step)
 
 
 

@@ -3,6 +3,9 @@ import torch as T
 
 
 class ActionSelector:
+    def __init__(self, on_q_last=None) -> None:
+        self.on_q_last = on_q_last
+
     def choose(
         self,
         q_last,
@@ -18,6 +21,13 @@ class ActionSelector:
                 selected_actions.append(
                     int(legal_actions[int(np.argmax(legal_values))])
                 )
+        if self.on_q_last is not None:
+            self.on_q_last(
+                q_last,
+                legal_actions_per_sample,
+                epsilon,
+                selected_actions,
+            )
         return selected_actions
 
 

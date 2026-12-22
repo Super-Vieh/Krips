@@ -4,6 +4,7 @@ import numpy as np
 import torch as T
 
 from Agent import Agent
+from Agent.dtqn.cards import card_distribution_loss
 from Agent.dtqn import (
     ActionRing,
     ActionSelector,
@@ -13,8 +14,10 @@ from Agent.dtqn import (
     DoubleDQNLossSpec,
     GradientUpdater,
     LossSpec,
+    MonitoringSuite,
     PrecisionBridge,
     SequencePreparer,
+    WindowedTargetProvider,
 )
 from Network import DTQN
 from Transitions import Transition
@@ -34,6 +37,14 @@ class AgentDTQN(Agent):
         loss: str = "mse",
         loss_spec: LossSpec | None = None,
         action_selector: ActionSelector | None = None,
+        aux_loss_weight: float = 0.0,
+        monitor=None,
+        window_size: int = 0,
+        deep_window_size: int = 0,
+        deep_window_noise_std: float = 0.05,
+        deep_window_passes: int = 5,
+        deep_window_probe_batch: int = 64,
+        deep_window_uncertainty: bool = True,
     ) -> None:
         if history < 1:
             raise ValueError("history must be at least 1")
@@ -47,6 +58,13 @@ class AgentDTQN(Agent):
         self.history: int = history
         self.n_steps: int = n_steps
         self.loss_name: str = loss
+        self.aux_loss_weight: float = float(aux_loss_weight)
+        self.use_attention_entropy: bool = bool(
+            getattr(nn, "use_attention_entropy", False)
+        )
+        self.aux_card_task: bool = bool(
+            getattr(nn, "aux_card_task", False)
+        )
         self.gradient_clip_norm: float | None = gradient_clip_norm
         self.target_update_frequency: int = target_update_frequency
         self.num_train_steps: int = 0
@@ -63,6 +81,18 @@ class AgentDTQN(Agent):
             nn, history, n_steps, gamma
         )
         self.batch_store = BatchStore(nn, target_nn, n_steps)
+        self.window_provider = WindowedTargetProvider(
+            nn,
+            window_size=window_size,
+            deep_window_size=deep_window_size,
+            deep_window_noise_std=deep_window_noise_std,
+            deep_window_passes=deep_window_passes,
+            deep_window_probe_batch=deep_window_probe_batch,
+            deep_window_uncertainty=deep_window_uncertainty,
+        )
+        self._window_enabled = bool(self.window_provider.enabled)
+        if self._window_enabled:
+            self.batch_store.target_evaluator = self.window_provider.evaluate
         self.precision = PrecisionBridge(nn, target_nn is not None)
         self.loss_spec = (
             loss_spec if loss_spec is not None else DoubleDQNLossSpec(loss)
@@ -73,6 +103,11 @@ class AgentDTQN(Agent):
         self.selector = (
             action_selector if action_selector is not None else ActionSelector()
         )
+        self.monitor = (
+            monitor if isinstance(monitor, MonitoringSuite) else MonitoringSuite(monitor)
+        )
+        if self.monitor.enabled:
+            self.selector.on_q_last = self._on_monitor_q_last
         self.action_ring = ActionRing(
             nn, self.precision, self._selection_needs_eval, self.selector
         )
@@ -107,6 +142,29 @@ class AgentDTQN(Agent):
 
     def reserve_caches(self, capacity: int, max_len: int) -> None:
         self.batch_store.reserve_caches(capacity, max_len)
+
+    def _on_monitor_q_last(
+        self,
+        q_last,
+        legal_actions_per_sample: list[list[int]],
+        epsilon: float,
+        selected_actions: list[int],
+    ) -> None:
+        self.monitor.on_q_last(
+            q_last, legal_actions_per_sample, epsilon, selected_actions
+        )
+
+    def probe_monitoring(self, sequences: list[dict]) -> dict:
+        if not self.monitor.enabled:
+            return {}
+        metrics = self.monitor.probe(self, sequences)
+        self.monitor.apply_thresholds(metrics)
+        return metrics
+
+    def pop_monitoring_metrics(self) -> dict:
+        if not self.monitor.enabled:
+            return {}
+        return self.monitor.pop_collection_metrics()
 
     def reset_sequence_cache(self) -> None:
         self.batch_store.reset()
@@ -232,11 +290,15 @@ class AgentDTQN(Agent):
             sequences, observations, actions, max_len, compact
         )
         forward_nn = self.precision.forward_nn
+        use_extras = self.use_attention_entropy or (
+            self.aux_card_task and self.aux_loss_weight > 0
+        )
         if (
             compact
             and counts is None
             and self.target_nn is not None
             and self.precision.amp_nn is not None
+            and not use_extras
         ):
             action_count = self.nn.ffn[-1].out_features
             cache = self.batch_store.fill_target_cache(
@@ -256,17 +318,28 @@ class AgentDTQN(Agent):
             )
             if compiled_loss is not None:
                 return compiled_loss
-        q_values, online_next_q = self.compiled.forward_pair(
-            forward_nn,
-            observations,
-            model_actions,
-            next_observations,
-            next_actions,
-            compact
-            or all(
-                sequence["next_observations"] is None for sequence in sequences
-            ),
-        )
+        extras = None
+        if use_extras:
+            q_values, online_next_q, extras = self.compiled.forward_pair_with_extras(
+                forward_nn,
+                observations,
+                model_actions,
+                next_observations,
+                next_actions,
+                valid_lengths=lengths_t,
+            )
+        else:
+            q_values, online_next_q = self.compiled.forward_pair(
+                forward_nn,
+                observations,
+                model_actions,
+                next_observations,
+                next_actions,
+                compact
+                or all(
+                    sequence["next_observations"] is None for sequence in sequences
+                ),
+            )
         q_selected = q_values.gather(-1, actions).squeeze(-1)
         if q_selected.dtype != self.nn.ffn[0].weight.dtype:
             q_selected = q_selected.to(self.nn.ffn[0].weight.dtype)
@@ -281,7 +354,7 @@ class AgentDTQN(Agent):
             next_actions_argmax = self.loss_spec.select_next_actions(
                 online_next_q, next_legal_mask
             )
-            if self.target_nn is None:
+            if self.target_nn is None and not self._window_enabled:
                 next_q = online_next_q.gather(-1, next_actions_argmax).squeeze(-1)
             else:
                 next_q = self.batch_store.target_next_q_selected(
@@ -305,9 +378,30 @@ class AgentDTQN(Agent):
             next_q, next_legal_mask, aux, q_selected.dtype, gamma_n
         )
         loss_values = self.loss_spec.per_element_loss(q_selected, target_values)
-        return self.loss_spec.aggregate_loss(
+        loss = self.loss_spec.aggregate_loss(
             loss_values, valid_mask, counts, full_mask, max_len
         )
+        if use_extras and extras is not None:
+            if self.use_attention_entropy:
+                entropies = extras.get("attention_entropies")
+                if entropies is not None and entropies[0] is not None:
+                    loss = loss + forward_nn.attention_entropy_losses(
+                        entropies, lengths_t
+                    )
+            if (
+                self.aux_card_task
+                and self.aux_loss_weight > 0
+                and "aux_card_logits" in extras
+                and tensors.aux_card_slots is not None
+            ):
+                aux_loss, _ = card_distribution_loss(
+                    extras["aux_card_logits"],
+                    tensors.aux_card_slots,
+                    tensors.aux_card_unseen,
+                )
+                if aux_loss is not None:
+                    loss = loss + self.aux_loss_weight * aux_loss
+        return loss
 
     def _per_element_loss(
         self,
@@ -420,6 +514,9 @@ class AgentDTQN(Agent):
     def sync_target(self) -> None:
         if self.target_nn is not None:
             self.target_nn.load_state_dict(self.nn.state_dict())
+        if self._window_enabled:
+            self.window_provider.push()
+        if self.target_nn is not None or self._window_enabled:
             self.batch_store.bump_target_version()
 
     def mask_actions(

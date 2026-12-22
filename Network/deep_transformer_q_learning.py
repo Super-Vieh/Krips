@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import numpy as np
@@ -68,6 +70,18 @@ class DTQN(nn.Module):
         discrete: bool = False,
         vocab_sizes: Optional[Union[np.ndarray, int]] = None,#Menge and ellementen die encodiert werden müssen
         bag_size: int = 0,
+        qk_norm: str = "none",
+        attention_entropy_regularization: bool = False,
+        attention_entropy_target_fraction: float = 0.8,
+        attention_entropy_targets: Optional[Union[list, tuple]] = None,
+        attention_entropy_temperature_init: float = 0.01,
+        attention_entropy_temperature_min: float = 1e-4,
+        attention_entropy_temperature_max: float = 10.0,
+        aux_card_task: bool = False,
+        aux_card_hidden: int = 64,
+        aux_card_stock_depth: int = 13,
+        aux_card_reserve_depth: int = 13,
+        aux_card_types: int = 52,
         **kwargs,
     ):
         super().__init__()
@@ -139,10 +153,72 @@ class DTQN(nn.Module):
                     dropout,
                     attn_gate,
                     mlp_gate,
+                    qk_norm=qk_norm,
                 )
                 for _ in range(num_layers)
             ]
         )
+
+        self.qk_norm = qk_norm
+        self.use_attention_entropy = bool(attention_entropy_regularization)
+        self.attention_entropy_target_fraction = float(
+            attention_entropy_target_fraction
+        )
+        self.attention_entropy_temperature_min = float(
+            attention_entropy_temperature_min
+        )
+        self.attention_entropy_temperature_max = float(
+            attention_entropy_temperature_max
+        )
+        if self.use_attention_entropy:
+            if attention_entropy_targets is not None:
+                targets = torch.tensor(
+                    attention_entropy_targets, dtype=torch.float32
+                )
+                if targets.ndim != 2 or targets.shape[0] != num_layers:
+                    raise ValueError(
+                        "attention_entropy_targets must have shape (num_layers, 2)"
+                    )
+                self.register_buffer(
+                    "attention_entropy_targets_buffer", targets
+                )
+            else:
+                self.register_buffer(
+                    "attention_entropy_targets_buffer",
+                    torch.zeros((num_layers, 2), dtype=torch.float32),
+                )
+            self.attention_entropy_targets_explicit = (
+                attention_entropy_targets is not None
+            )
+            self.attention_entropy_temperature = nn.Parameter(
+                torch.full(
+                    (num_layers, 2),
+                    math.log(float(attention_entropy_temperature_init)),
+                )
+            )
+        else:
+            self.attention_entropy_targets_explicit = False
+            self.attention_entropy_temperature = None
+        self.aux_card_task = bool(aux_card_task)
+        self.aux_card_types = int(aux_card_types)
+        self.aux_card_slot_count = (
+            2 * int(aux_card_stock_depth) + 2 * int(aux_card_reserve_depth)
+            if self.aux_card_task
+            else 0
+        )
+        if self.aux_card_task:
+            if self.aux_card_slot_count <= 0:
+                raise ValueError("aux_card_task requires positive depths")
+            self.aux_card_head = nn.Sequential(
+                nn.Linear(inner_embed_size, aux_card_hidden),
+                nn.ReLU(),
+                nn.Linear(
+                    aux_card_hidden,
+                    self.aux_card_slot_count * self.aux_card_types,
+                ),
+            )
+        else:
+            self.aux_card_head = None
 
         self.bag_size = bag_size
         self.bag_attn_weights = None
@@ -175,6 +251,55 @@ class DTQN(nn.Module):
                 obss = obss.to(target_dtype)
         return self.obs_embedding(obss)
 
+    def attention_entropy_losses(
+        self,
+        entropies: list[torch.Tensor],
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        device = entropies[0].device
+        batch, _, seq_len = entropies[0].shape
+        positions = torch.arange(seq_len, device=device)
+        valid_other = positions.unsqueeze(0) < (lengths.unsqueeze(1) - 1)
+        last_positions = (lengths - 1).clamp_min(0)
+        batch_index = torch.arange(batch, device=device)
+        layer_means = []
+        for entropy in entropies:
+            head_mean = entropy.mean(dim=1)
+            last_mean = head_mean[batch_index, last_positions].mean()
+            if valid_other.any():
+                other_mean = head_mean[valid_other].mean()
+            else:
+                other_mean = last_mean
+            layer_means.append(torch.stack([other_mean, last_mean]))
+        group_means = torch.stack(layer_means)
+        temperature = torch.exp(self.attention_entropy_temperature).clamp(
+            min=self.attention_entropy_temperature_min,
+            max=self.attention_entropy_temperature_max,
+        )
+        temperature_no_grad = temperature.detach()
+        if self.attention_entropy_targets_explicit:
+            targets = self.attention_entropy_targets_buffer.to(group_means.dtype)
+        else:
+            max_entropy = torch.log(
+                torch.arange(
+                    seq_len, device=device, dtype=group_means.dtype
+                ) + 1.0
+            )
+            last_max = max_entropy[-1]
+            if seq_len > 1:
+                other_max = max_entropy[1:].mean()
+            else:
+                other_max = last_max
+            group_targets = torch.stack([other_max, last_max]) * (
+                self.attention_entropy_target_fraction
+            )
+            targets = group_targets.unsqueeze(0).expand_as(group_means)
+        attention_loss = -(temperature_no_grad * group_means).mean()
+        temperature_loss = (
+            temperature * (group_means.detach() - targets)
+        ).mean()
+        return attention_loss + temperature_loss
+
     def forward(
         self,
         obss: torch.Tensor,
@@ -182,7 +307,11 @@ class DTQN(nn.Module):
         bag_obss: Optional[torch.Tensor] = None,
         bag_actions: Optional[torch.Tensor] = None,
         precomputed_obs_embedding: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        return_extras: bool = False,
+        capture_attention: bool = False,
+        valid_lengths: Optional[torch.Tensor] = None,
+        noise_std: Optional[float] = None,
+    ):
         """
         obss    is  batch x seq_len  x obs_dim
         actions is  batch x seq_len  x       1
@@ -216,11 +345,19 @@ class DTQN(nn.Module):
             token_embeddings = torch.concat([action_embed, token_embeddings], dim=-1)
 
         # [batch x seq_len x model_embed] -> [batch x seq_len x model_embed]
-        working_memory = self.transformer_layers(
-            self.dropout(
-                token_embeddings + self.position_embedding()[:, :history_len, :]
-            )
+        hidden = self.dropout(
+            token_embeddings + self.position_embedding()[:, :history_len, :]
         )
+        return_entropy = bool(return_extras and self.use_attention_entropy)
+        for layer in self.transformer_layers:
+            hidden = layer(
+                hidden,
+                noise_std=noise_std,
+                capture_attention=bool(capture_attention and return_extras),
+                return_entropy=return_entropy,
+                valid_lengths=valid_lengths,
+            )
+        working_memory = hidden
 
         if self.bag_size > 0:
             # [batch x bag_size x action_embed] + [batch x bag_size x obs_embed] -> [batch x bag_size x model_embed]
@@ -239,4 +376,27 @@ class DTQN(nn.Module):
         else:
             output = self.ffn(working_memory)
 
-        return output[:, -history_len:, :]
+        output = output[:, -history_len:, :]
+        if not return_extras:
+            return output
+        extras = {}
+        if capture_attention:
+            extras["attention_stats"] = [
+                layer.last_attention_stats
+                for layer in self.transformer_layers
+            ]
+        if self.use_attention_entropy:
+            extras["attention_entropies"] = [
+                layer.last_attention_entropy
+                for layer in self.transformer_layers
+            ]
+        if self.aux_card_task:
+            extras["hidden_state"] = working_memory
+            aux_logits = self.aux_card_head(working_memory)
+            extras["aux_card_logits"] = aux_logits.view(
+                working_memory.size(0),
+                working_memory.size(1),
+                self.aux_card_slot_count,
+                self.aux_card_types,
+            )
+        return output, extras

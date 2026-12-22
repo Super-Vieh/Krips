@@ -180,6 +180,23 @@ class SequencePreparer:
                     terminal[index] = True
                     valid[index] = False
 
+        card_slots = None
+        card_unseen = None
+        beliefs = [getattr(transition, "aux_card_belief", None) for transition in sequence]
+        if any(belief is not None for belief in beliefs):
+            slot_width = max(
+                len(belief[0]) for belief in beliefs if belief is not None
+            )
+            card_slots = np.full((length, slot_width), -2, dtype=np.int8)
+            card_unseen = np.zeros((length, 52), dtype=np.int8)
+            for row, belief in enumerate(beliefs):
+                if belief is None:
+                    continue
+                slots_row, unseen_row = belief
+                width = min(len(slots_row), slot_width)
+                card_slots[row, :width] = slots_row[:width]
+                unseen_width = min(len(unseen_row), 52)
+                card_unseen[row, :unseen_width] = unseen_row[:unseen_width]
         prepared = {
             "length": length,
             "observations": observations,
@@ -195,6 +212,8 @@ class SequencePreparer:
             "n_steps": self.n_steps,
             "gamma": self.gamma,
             "transitions": sequence,
+            "aux_card_slots": card_slots,
+            "aux_card_unseen": card_unseen,
             "target_version": -1,
             "target_q": None,
         }
