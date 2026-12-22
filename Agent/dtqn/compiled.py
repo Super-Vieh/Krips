@@ -86,6 +86,7 @@ class CompiledEngine:
         share_obs_embedding: bool,
     ) -> tuple[T.Tensor, T.Tensor]:
         amp = self.precision.amp_nn
+        pair_device = next(self.nn.parameters()).device
         if getattr(forward_nn, "use_attention_entropy", False) or getattr(
             forward_nn, "aux_card_task", False
         ):
@@ -96,7 +97,7 @@ class CompiledEngine:
                 next_observations,
                 next_actions,
             )[:2]
-        if amp is None or self._compiled_disabled:
+        if (amp is None and pair_device.type != "cuda") or self._compiled_disabled:
             if share_obs_embedding and self.can_share_obs_embedding(forward_nn):
                 return self.forward_pair_shared_embedding(
                     forward_nn,
@@ -120,16 +121,16 @@ class CompiledEngine:
             if count >= 64 and len(self._compiled_forward_cache) < 4:
                 try:
                     self._prepare_env()
-                    amp = self.precision.amp_nn
+                    net = self.precision.forward_nn
                     use_shared_obs = bool(use_shared_key)
                     shift = self.n_steps
 
                     def pair_function(obs, acts, next_obs, next_acts):
                         if use_shared_obs:
-                            obs_embed = amp.encode_observations(obs)
+                            obs_embed = net.encode_observations(obs)
                             with T.no_grad():
                                 obs_bias = (
-                                    amp.obs_embedding.observation_embedding.bias
+                                    net.obs_embedding.observation_embedding.bias
                                 )
                                 seq_len = obs.size(1)
                                 if shift < seq_len:
@@ -146,17 +147,17 @@ class CompiledEngine:
                                     next_obs_embed = obs_bias.view(
                                         1, 1, -1
                                     ).expand(obs.size(0), seq_len, -1)
-                            q = amp(obs, acts, precomputed_obs_embedding=obs_embed)
+                            q = net(obs, acts, precomputed_obs_embedding=obs_embed)
                             with T.no_grad():
-                                next_q = amp(
+                                next_q = net(
                                     next_obs,
                                     next_acts,
                                     precomputed_obs_embedding=next_obs_embed,
                                 )
                             return q, next_q
-                        q = amp(obs, acts)
+                        q = net(obs, acts)
                         with T.no_grad():
-                            next_q = amp(next_obs, next_acts)
+                            next_q = net(next_obs, next_acts)
                         return q, next_q
 
                     entry = T.compile(pair_function, dynamic=False)
@@ -274,8 +275,9 @@ class CompiledEngine:
             getattr(forward_nn, "use_attention_entropy", False)
         )
         use_aux = bool(getattr(forward_nn, "aux_card_task", False))
+        compile_device = next(self.nn.parameters()).device
         if (
-            self.precision.amp_nn is not None
+            (self.precision.amp_nn is not None or compile_device.type == "cuda")
             and not capture_attention
             and not self._extras_compiled_disabled
         ):
@@ -422,13 +424,13 @@ class CompiledEngine:
             if count >= 64 and len(self._compiled_loss_cache) < 8:
                 try:
                     self._prepare_env()
-                    amp = self.precision.amp_nn
+                    net = self.precision.forward_nn
                     loss_spec = self.loss_spec
                     gamma_n = self.gamma ** self.n_steps
                     shift = self.n_steps
                     master_dtype = self.nn.ffn[0].weight.dtype
                     action_count = self.nn.ffn[-1].out_features
-                    use_shared_obs = self.can_share_obs_embedding(amp)
+                    use_shared_obs = self.can_share_obs_embedding(net)
 
                     use_full_mask = full_mask
 
@@ -445,10 +447,10 @@ class CompiledEngine:
                     ):
                         seq_len = obs.size(1)
                         if use_shared_obs:
-                            obs_embed = amp.encode_observations(obs)
+                            obs_embed = net.encode_observations(obs)
                             with T.no_grad():
                                 obs_bias = (
-                                    amp.obs_embedding.observation_embedding.bias
+                                    net.obs_embedding.observation_embedding.bias
                                 )
                                 if shift < seq_len:
                                     next_obs_embed = T.cat(
@@ -464,19 +466,19 @@ class CompiledEngine:
                                     next_obs_embed = obs_bias.view(1, 1, -1).expand(
                                         obs.size(0), seq_len, -1
                                     )
-                            q_values = amp(
+                            q_values = net(
                                 obs, acts, precomputed_obs_embedding=obs_embed
                             )
                             with T.no_grad():
-                                online_next_q = amp(
+                                online_next_q = net(
                                     next_obs,
                                     next_acts,
                                     precomputed_obs_embedding=next_obs_embed,
                                 )
                         else:
-                            q_values = amp(obs, acts)
+                            q_values = net(obs, acts)
                             with T.no_grad():
-                                online_next_q = amp(next_obs, next_acts)
+                                online_next_q = net(next_obs, next_acts)
                         q_selected = q_values.gather(-1, acts).squeeze(-1)
                         if q_selected.dtype != master_dtype:
                             q_selected = q_selected.to(master_dtype)

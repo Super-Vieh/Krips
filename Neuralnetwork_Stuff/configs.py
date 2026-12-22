@@ -26,7 +26,7 @@ CONFIG: dict = {
     # Environment / Reward
     "max_episode_steps": 2000,
     "semi_online": True,
-    "vectorized_collection": True,
+    "vectorized_collection": False,
     "vectorized_compile": True,
     "vectorized_min_batch_size": 256,
     "n_steps": 3,

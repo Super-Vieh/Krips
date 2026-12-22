@@ -163,11 +163,26 @@ class BatchStore:
                 new_cache[: old.size(0), : old.size(1), : old.size(2)] = old
             self._target_cache = new_cache
 
+    def _stream_sync(self, device: T.device) -> None:
+        if device.type == "cuda":
+            T.cuda.current_stream(device).synchronize()
+        else:
+            T.xpu.current_stream(device).synchronize()
+
+    def _record_event(self, device: T.device):
+        if device.type == "cuda":
+            event = T.cuda.Event()
+            event.record(T.cuda.current_stream(device))
+        else:
+            event = T.xpu.Event()
+            event.record(T.xpu.current_stream(device))
+        return event
+
     def reset(self) -> None:
+        device = next(self.nn.parameters()).device
         if self._pending_ring is not None or self._dev_obs is not None:
-            device = next(self.nn.parameters()).device
-            if device.type == "xpu":
-                T.xpu.current_stream(device).synchronize()
+            if device.type in ("xpu", "cuda"):
+                self._stream_sync(device)
         self._cache_owner = object()
         self._slot_counter = 0
         self.target_version = 0
@@ -185,6 +200,10 @@ class BatchStore:
         self._pending_ring_cursor = 0
         self._pending_stage_key = None
         self._pending_stage_dev = None
+        if device.type == "xpu" and hasattr(T.xpu, "empty_cache"):
+            T.xpu.empty_cache()
+        elif device.type == "cuda" and hasattr(T.cuda, "empty_cache"):
+            T.cuda.empty_cache()
 
     def deduplicate(
         self, prepared: list[dict]
@@ -327,13 +346,13 @@ class BatchStore:
 
     def _slots_to_device(self, values) -> T.Tensor:
         device = next(self.nn.parameters()).device
-        if device.type != "xpu":
+        if device.type not in ("xpu", "cuda"):
             return T.as_tensor(values, dtype=T.long, device=device)
         count = len(values)
         ring = self._slots_ring
         if ring is None or ring[0]["pin"].numel() < count:
             if ring is not None:
-                T.xpu.current_stream(device).synchronize()
+                self._stream_sync(device)
             capacity = 128
             while capacity < count:
                 capacity *= 2
@@ -357,9 +376,7 @@ class BatchStore:
             event.synchronize()
         slot["pin_np"][:count] = values
         slot["dev"][:count].copy_(slot["pin"][:count], non_blocking=True)
-        event = T.xpu.Event()
-        event.record(T.xpu.current_stream(device))
-        slot["event"] = event
+        slot["event"] = self._record_event(device)
         return slot["dev"][:count]
 
     def _stage_pending(
@@ -381,7 +398,7 @@ class BatchStore:
             or ring[0]["obs_pin"].size(0) < count
         ):
             if ring is not None:
-                T.xpu.current_stream(device).synchronize()
+                self._stream_sync(device)
             capacity = 128
             while capacity < count:
                 capacity *= 2
@@ -561,9 +578,7 @@ class BatchStore:
             dev["aux_unseen"][:count].copy_(
                 slot["aux_unseen_pin"][:count], non_blocking=True
             )
-        event = T.xpu.Event()
-        event.record(T.xpu.current_stream(device))
-        slot["event"] = event
+        slot["event"] = self._record_event(device)
         pending_slots = self._slots_to_device(slots_np)
         self._dev_obs.index_copy_(0, pending_slots, dev["obs"][:count])
         self._dev_actions.index_copy_(0, pending_slots, dev["actions"][:count])
@@ -616,7 +631,10 @@ class BatchStore:
             new_slots = max(64, required_slots)
             new_len = max_len
             if self._dev_obs is not None:
-                new_slots = max(new_slots, self._dev_obs.size(0) * 2)
+                old_slots = self._dev_obs.size(0)
+                new_slots = max(
+                    new_slots, old_slots + max(1024, old_slots // 4)
+                )
                 new_len = max(new_len, self._dev_obs.size(1))
             new_obs = T.zeros(
                 (new_slots, new_len, *obs_shape), dtype=T.int8, device=device
@@ -644,7 +662,7 @@ class BatchStore:
             self._dev_obs.size(0), self._dev_obs.size(1), device
         )
         if pending:
-            if device.type == "xpu":
+            if device.type in ("xpu", "cuda"):
                 self._stage_pending(
                     pending,
                     obs_shape,
@@ -838,7 +856,10 @@ class BatchStore:
                 new_slots = max(512, required_slots)
                 new_len = required_len
                 if self._target_cache is not None:
-                    new_slots = max(new_slots, self._target_cache.size(0) * 2)
+                    old_slots = self._target_cache.size(0)
+                    new_slots = max(
+                        new_slots, old_slots + max(1024, old_slots // 4)
+                    )
                     new_len = max(new_len, self._target_cache.size(1))
                 new_cache = T.zeros(
                     (new_slots, new_len, action_count),

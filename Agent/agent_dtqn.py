@@ -347,7 +347,10 @@ class AgentDTQN(Agent):
             compact
             and counts is None
             and self.target_nn is not None
-            and self.precision.amp_nn is not None
+            and (
+                self.precision.amp_nn is not None
+                or device.type == "cuda"
+            )
             and not use_extras
         ):
             action_count = self.nn.ffn[-1].out_features

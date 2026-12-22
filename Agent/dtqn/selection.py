@@ -176,8 +176,15 @@ class ActionRing:
         if self._selection_needs_eval:
             forward_nn.eval()
         try:
-            with T.no_grad():
-                q_values = forward_call(observations_seq, model_actions)
+            try:
+                with T.no_grad():
+                    q_values = forward_call(observations_seq, model_actions)
+            except Exception:
+                if self._compiled_forward is None:
+                    raise
+                self._compiled_forward = None
+                with T.no_grad():
+                    q_values = forward_nn(observations_seq, model_actions)
         finally:
             if self._selection_needs_eval:
                 forward_nn.train(was_training)
@@ -229,7 +236,7 @@ class ActionRing:
         self._ring_row_index = T.arange(capacity, dtype=T.long, device=device)
         self._ring_offsets = np.arange(history_len, dtype=np.int64)
         self._ring_capacity = capacity
-        self._ring_pinned = device.type == "xpu"
+        self._ring_pinned = device.type in ("xpu", "cuda")
         if self._ring_pinned:
             slots = 4
             action_count = self.nn.ffn[-1].out_features
@@ -389,7 +396,10 @@ class ActionRing:
             self._ring_q_dtype[slot] = effective_dtype
         q_pin = self._ring_q_pin[slot]
         q_pin[:count].copy_(q_last_tensor, non_blocking=True)
-        T.xpu.current_stream(device).synchronize()
+        if device.type == "cuda":
+            T.cuda.current_stream(device).synchronize()
+        else:
+            T.xpu.current_stream(device).synchronize()
         q_last = self._ring_q_pin_np[slot][:count]
         selected_actions = self.selector.choose(
             q_last, legal_actions_per_sample, epsilon

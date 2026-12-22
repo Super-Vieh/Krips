@@ -82,8 +82,11 @@ class AgentTrainer:
                 max_episode_steps=max_episode_steps,
                 reward_config=configs["reward"],
             )
-            if compile_enabled and device.type == "xpu":
-                env.enable_compile()
+            if compile_enabled and device.type in ("xpu", "cuda"):
+                try:
+                    env.enable_compile()
+                except Exception as error:
+                    print(f"Vectorized compile disabled: {error}")
             self._vectorized_env = env
             self._vectorized_env_key = key
         return self._vectorized_env
@@ -140,7 +143,7 @@ class AgentTrainer:
             agent.init_gpu_selection_cache(batch_size)
         if (
             configs.get("vectorized_compile", True)
-            and device.type == "xpu"
+            and device.type in ("xpu", "cuda")
             and hasattr(agent, "enable_compiled_selection")
         ):
             try:
@@ -841,6 +844,17 @@ class AgentTrainer:
                 round_config, len(new_episodes), agent=training_agent
             )
             training_end = time.perf_counter()
+            training_device = next(training_agent.nn.parameters()).device
+            if (
+                training_device.type == "xpu"
+                and hasattr(T.xpu, "empty_cache")
+            ):
+                T.xpu.empty_cache()
+            elif (
+                training_device.type == "cuda"
+                and hasattr(T.cuda, "empty_cache")
+            ):
+                T.cuda.empty_cache()
             if mean_loss is not None:
                 self.tensorboard.log_round(
                     round_index,
@@ -892,7 +906,7 @@ class AgentTrainer:
         if callable(reserve_caches) and uses_sequences:
             reset_cache = getattr(agent, "reset_sequence_cache", None)
             if callable(reset_cache) and agent.sequence_slot_count > max(
-                1024, 2 * len(transitions)
+                1024, int(len(transitions) * 1.4)
             ):
                 reset_cache()
             reserve_caches(

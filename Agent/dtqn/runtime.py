@@ -9,8 +9,15 @@ class PrecisionBridge:
         self._amp_nn = None
         self._amp_parameters: list[T.nn.Parameter] = []
         device = next(self.nn.parameters()).device
+        amp_dtype = None
         if device.type == "xpu":
             amp_dtype = T.bfloat16 if has_target else T.float16
+        elif (
+            device.type == "cuda"
+            and T.cuda.get_device_capability(device)[0] >= 8
+        ):
+            amp_dtype = T.bfloat16
+        if amp_dtype is not None:
             self._amp_nn = copy.deepcopy(self.nn).to(
                 dtype=amp_dtype, device=device
             )
@@ -115,7 +122,7 @@ class AsyncFiniteGuard:
                 raise RuntimeError("Non-finite gradient norm")
 
     def enqueue(self, finite: T.Tensor, device: T.device) -> None:
-        if device.type != "xpu":
+        if device.type not in ("xpu", "cuda"):
             if not bool(finite):
                 raise RuntimeError("Non-finite gradient norm")
             return
@@ -135,8 +142,12 @@ class AsyncFiniteGuard:
             entry = ring[self._cursor % len(ring)]
             self._cursor += 1
         entry["pin"].copy_(finite.reshape(1), non_blocking=True)
-        event = T.xpu.Event()
-        event.record(T.xpu.current_stream(device))
+        if device.type == "cuda":
+            event = T.cuda.Event()
+            event.record(T.cuda.current_stream(device))
+        else:
+            event = T.xpu.Event()
+            event.record(T.xpu.current_stream(device))
         entry["event"] = event
         entry["pending"] = True
 
