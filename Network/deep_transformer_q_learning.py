@@ -81,6 +81,7 @@ class DTQN(nn.Module):
         aux_card_hidden: int = 64,
         aux_card_stock_depth: int = 13,
         aux_card_reserve_depth: int = 13,
+        aux_card_position_stride: int = 1,
         aux_card_types: int = 52,
         **kwargs,
     ):
@@ -201,6 +202,7 @@ class DTQN(nn.Module):
             self.attention_entropy_temperature = None
         self.aux_card_task = bool(aux_card_task)
         self.aux_card_types = int(aux_card_types)
+        self.aux_card_position_stride = max(1, int(aux_card_position_stride))
         self.aux_card_slot_count = (
             2 * int(aux_card_stock_depth) + 2 * int(aux_card_reserve_depth)
             if self.aux_card_task
@@ -300,6 +302,32 @@ class DTQN(nn.Module):
         ).mean()
         return attention_loss + temperature_loss
 
+    def aux_card_position_indices(self, seq_len: int, device) -> Optional[torch.Tensor]:
+        stride = self.aux_card_position_stride
+        if stride <= 1:
+            return None
+        positions = torch.arange(
+            seq_len - 1, -1, -stride, device=device
+        )
+        return torch.flip(positions, dims=(0,))
+
+    def aux_card_logits_from_hidden(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        positions = self.aux_card_position_indices(
+            hidden_state.size(1), hidden_state.device
+        )
+        selected = (
+            hidden_state
+            if positions is None
+            else hidden_state.index_select(1, positions)
+        )
+        logits = self.aux_card_head(selected)
+        return logits.view(
+            hidden_state.size(0),
+            selected.size(1),
+            self.aux_card_slot_count,
+            self.aux_card_types,
+        )
+
     def forward(
         self,
         obss: torch.Tensor,
@@ -311,6 +339,7 @@ class DTQN(nn.Module):
         capture_attention: bool = False,
         valid_lengths: Optional[torch.Tensor] = None,
         noise_std: Optional[float] = None,
+        compute_aux_card: bool = True,
     ):
         """
         obss    is  batch x seq_len  x obs_dim
@@ -392,11 +421,13 @@ class DTQN(nn.Module):
             ]
         if self.aux_card_task:
             extras["hidden_state"] = working_memory
-            aux_logits = self.aux_card_head(working_memory)
-            extras["aux_card_logits"] = aux_logits.view(
-                working_memory.size(0),
-                working_memory.size(1),
-                self.aux_card_slot_count,
-                self.aux_card_types,
-            )
+            if compute_aux_card:
+                extras["aux_card_logits"] = self.aux_card_logits_from_hidden(
+                    working_memory
+                )
+                positions = self.aux_card_position_indices(
+                    working_memory.size(1), working_memory.device
+                )
+                if positions is not None:
+                    extras["aux_card_positions"] = positions
         return output, extras

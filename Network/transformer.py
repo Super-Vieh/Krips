@@ -100,7 +100,8 @@ class TransformerLayer(nn.Module):
         with torch.no_grad():
             batch, heads, seq_len, _ = probs.shape
             device = probs.device
-            entropy = -(probs * torch.log(probs.clamp_min(1e-9))).sum(dim=-1)
+            probs_f = probs.float()
+            entropy = -(probs_f * torch.log(probs_f.clamp_min(1e-9))).sum(dim=-1)
             if valid_lengths is not None:
                 positions = torch.arange(seq_len, device=device)
                 valid = positions.unsqueeze(0) < valid_lengths.unsqueeze(1)
@@ -111,27 +112,44 @@ class TransformerLayer(nn.Module):
             valid_heads = valid.unsqueeze(1).expand(batch, heads, seq_len)
             entropy_valid = entropy[valid_heads]
             max_entropy = torch.log(
-                torch.arange(seq_len, device=device, dtype=entropy.dtype) + 1.0
+                torch.arange(seq_len, device=device, dtype=torch.float32) + 1.0
             ).clamp_min(1e-6)
             normalized = entropy / max_entropy.view(1, 1, seq_len)
             norm_valid = normalized[valid_heads]
             if entropy_valid.numel() == 0:
                 zero = torch.zeros((), device=device)
-                return {
-                    "entropy_mean": zero,
-                    "entropy_norm_mean": zero,
-                    "entropy_norm_p10": zero,
-                    "entropy_last": zero,
-                    "entropy_other": zero,
-                    "entropy_norm_last": zero,
-                    "entropy_norm_other": zero,
-                    "effective_tokens_mean": zero,
-                    "max_weight_mean": zero,
-                    "last_k_mass_mean": zero,
-                    "history_mass_mean": zero,
-                    "logit_std": zero,
-                    "logit_absmax": zero,
-                }
+                keys = (
+                    "entropy_mean",
+                    "entropy_std",
+                    "entropy_norm_mean",
+                    "entropy_norm_std",
+                    "entropy_norm_p10",
+                    "entropy_norm_p25",
+                    "entropy_norm_p50",
+                    "entropy_norm_p90",
+                    "entropy_last",
+                    "entropy_other",
+                    "entropy_norm_last",
+                    "entropy_norm_other",
+                    "effective_tokens_mean",
+                    "effective_tokens_fraction_mean",
+                    "herfindahl_mean",
+                    "tokens_for_50pct_mean",
+                    "tokens_for_90pct_mean",
+                    "tokens_for_90pct_p90",
+                    "top1_mass_mean",
+                    "top2_mass_mean",
+                    "top3_mass_mean",
+                    "top5_mass_mean",
+                    "top1_mass_p90",
+                    "dead_token_fraction_mean",
+                    "max_weight_mean",
+                    "last_k_mass_mean",
+                    "history_mass_mean",
+                    "logit_std",
+                    "logit_absmax",
+                )
+                return {key: zero for key in keys}
             last_positions = (
                 (valid_lengths - 1).clamp_min(0)
                 if valid_lengths is not None
@@ -142,18 +160,20 @@ class TransformerLayer(nn.Module):
             batch_idx = torch.arange(batch, device=device)
             entropy_last = entropy[:, :, :][
                 batch_idx, :, last_positions
-            ].to(entropy.dtype).mean()
+            ].float().mean()
             norm_last = normalized[:, :, :][
                 batch_idx, :, last_positions
-            ].mean()
+            ].float().mean()
             other_mask = valid.clone()
             other_mask[batch_idx, last_positions] = False
             other_mask[:, 0] = False
             if other_mask.any():
-                entropy_other = entropy[other_mask.unsqueeze(1).expand_as(entropy)].mean()
+                entropy_other = entropy[
+                    other_mask.unsqueeze(1).expand_as(entropy)
+                ].float().mean()
                 norm_other = normalized[
                     other_mask.unsqueeze(1).expand_as(normalized)
-                ].mean()
+                ].float().mean()
             else:
                 entropy_other = entropy_last
                 norm_other = norm_last
@@ -168,15 +188,79 @@ class TransformerLayer(nn.Module):
                     >= (last_pos_index.unsqueeze(1) - last_k + 1)
                 )
             )
-            row_probs = probs.mean(dim=1)
+            row_probs = probs_f.mean(dim=1)
             recent_mass = (
                 row_probs * recent_mask.unsqueeze(1).to(row_probs.dtype)
             ).sum(dim=-1)
             recent_valid_mask = valid & key_mask
             last_k_mass = recent_mass[recent_valid_mask].mean()
             history_mass = (1.0 - recent_mass)[recent_valid_mask].mean()
-            max_weight = probs.amax(dim=-1)[valid_heads].mean()
-            effective_tokens = entropy_valid.exp().mean()
+            max_weight = probs_f.amax(dim=-1)[valid_heads].mean()
+            effective_tokens = entropy_valid.exp()
+            effective_tokens_mean = effective_tokens.mean()
+            query_pos = torch.arange(seq_len, device=device)
+            key_count = (query_pos + 1).float().view(1, 1, seq_len)
+            effective_fraction = (
+                entropy.exp() / key_count
+            )[valid_heads].mean()
+            herfindahl = (probs_f.pow(2).sum(dim=-1))[valid_heads].mean()
+            sorted_probs = torch.sort(
+                probs_f, dim=-1, descending=True
+            ).values
+            cumulative = sorted_probs.cumsum(dim=-1)
+            tokens_for_50 = (
+                (cumulative < 0.5).sum(dim=-1) + 1
+            ).float()[valid_heads]
+            tokens_for_90 = (
+                (cumulative < 0.9).sum(dim=-1) + 1
+            ).float()[valid_heads]
+            top_values = sorted_probs[valid_heads]
+            top1 = top_values[:, 0]
+            top2 = top_values[:, : min(2, seq_len)].sum(dim=-1)
+            top3 = top_values[:, : min(3, seq_len)].sum(dim=-1)
+            top5 = top_values[:, : min(5, seq_len)].sum(dim=-1)
+            causal = key_pos.unsqueeze(0) <= query_pos.unsqueeze(1)
+            near_zero = (
+                (probs_f < 1e-4) & causal.view(1, 1, seq_len, seq_len)
+            ).float().sum(dim=-1)
+            dead_fraction = (
+                near_zero / key_count
+            )[valid_heads].mean()
+            entropy_std = entropy_valid.std(unbiased=False)
+            norm_std = norm_valid.std(unbiased=False)
+            norm_quantiles = torch.quantile(
+                norm_valid.float(),
+                torch.tensor(
+                    [0.1, 0.25, 0.5, 0.9],
+                    dtype=torch.float32,
+                    device=device,
+                ),
+            )
+            top1_p90 = torch.quantile(top1.float(), 0.9)
+            tokens_for_90_p90 = torch.quantile(tokens_for_90.float(), 0.9)
+            head_stats = {}
+            for head_index in range(heads):
+                head_mask = valid
+                head_entropy = entropy[:, head_index, :][head_mask]
+                head_norm = normalized[:, head_index, :][head_mask]
+                head_top1 = probs_f[:, head_index, :, :].amax(dim=-1)[head_mask]
+                head_top3 = (
+                    torch.sort(
+                        probs_f[:, head_index, :, :], dim=-1, descending=True
+                    ).values[:, :, : min(3, seq_len)].sum(dim=-1)
+                )[head_mask]
+                head_stats[f"head{head_index}_entropy_norm_mean"] = (
+                    head_norm.mean()
+                )
+                head_stats[f"head{head_index}_effective_tokens_mean"] = (
+                    head_entropy.exp().mean()
+                )
+                head_stats[f"head{head_index}_top1_mass_mean"] = (
+                    head_top1.mean()
+                )
+                head_stats[f"head{head_index}_top3_mass_mean"] = (
+                    head_top3.mean()
+                )
             mask_bool = self.attn_mask[:seq_len, :seq_len].bool()
             score_valid = raw_scores.masked_fill(
                 mask_bool.view(1, 1, seq_len, seq_len), 0.0
@@ -184,28 +268,50 @@ class TransformerLayer(nn.Module):
             raw_pair_mask = valid.unsqueeze(1).expand(batch, heads, seq_len).unsqueeze(-1) & (
                 ~mask_bool.view(1, 1, seq_len, seq_len)
             )
-            selected_scores = score_valid[raw_pair_mask]
+            selected_scores = score_valid[raw_pair_mask].float()
             if selected_scores.numel() == 0:
                 logit_std = torch.zeros((), device=device)
                 logit_absmax = torch.zeros((), device=device)
             else:
-                logit_std = selected_scores.std()
+                logit_std = selected_scores.std(unbiased=False)
                 logit_absmax = selected_scores.abs().amax()
-            return {
+            result = {
                 "entropy_mean": entropy_valid.mean(),
+                "entropy_std": entropy_std,
                 "entropy_norm_mean": norm_valid.mean(),
-                "entropy_norm_p10": torch.quantile(norm_valid.float(), 0.1),
+                "entropy_norm_std": norm_std,
+                "entropy_norm_p10": norm_quantiles[0],
+                "entropy_norm_p25": norm_quantiles[1],
+                "entropy_norm_p50": norm_quantiles[2],
+                "entropy_norm_p90": norm_quantiles[3],
                 "entropy_last": entropy_last,
                 "entropy_other": entropy_other,
                 "entropy_norm_last": norm_last,
                 "entropy_norm_other": norm_other,
-                "effective_tokens_mean": effective_tokens,
+                "effective_tokens_mean": effective_tokens_mean,
+                "effective_tokens_fraction_mean": effective_fraction,
+                "herfindahl_mean": herfindahl,
+                "tokens_for_50pct_mean": tokens_for_50.mean(),
+                "tokens_for_90pct_mean": tokens_for_90.mean(),
+                "tokens_for_90pct_p90": tokens_for_90_p90,
+                "top1_mass_mean": top1.mean(),
+                "top2_mass_mean": top2.mean(),
+                "top3_mass_mean": top3.mean(),
+                "top5_mass_mean": top5.mean(),
+                "top1_mass_p90": top1_p90,
+                "dead_token_fraction_mean": dead_fraction,
                 "max_weight_mean": max_weight,
                 "last_k_mass_mean": last_k_mass,
                 "history_mass_mean": history_mass,
                 "logit_std": logit_std,
                 "logit_absmax": logit_absmax,
+                "hist_entropy_norm": norm_valid.detach(),
+                "hist_entropy": entropy_valid.detach(),
+                "hist_top1_mass": top1.detach(),
+                "hist_tokens_for_90pct": tokens_for_90.detach(),
             }
+            result.update(head_stats)
+            return result
 
     def _self_attention(
         self,

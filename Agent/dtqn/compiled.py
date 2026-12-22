@@ -14,6 +14,9 @@ class CompiledEngine:
         self._shape_call_counts: dict[tuple[int, ...], int] = {}
         self._compiled_loss_cache: dict[tuple[int, ...], object] = {}
         self._loss_call_counts: dict[tuple[int, ...], int] = {}
+        self._compiled_extras_cache: dict[tuple[int, ...], object] = {}
+        self._extras_call_counts: dict[tuple[int, ...], int] = {}
+        self._extras_compiled_disabled: bool = False
         self._compiled_disabled: bool = False
 
     def _prepare_env(self) -> None:
@@ -187,6 +190,74 @@ class CompiledEngine:
             online_next_q = forward_nn(next_observations, next_actions)
         return q_values, online_next_q
 
+    def _compile_extras_function(
+        self,
+        forward_nn,
+        share: bool,
+        use_entropy: bool,
+        use_aux: bool,
+    ):
+        net = forward_nn
+        shift = self.n_steps
+
+        def extras_function(obs, acts, next_obs, next_acts):
+            if share:
+                obs_embed = net.encode_observations(obs)
+                with T.no_grad():
+                    obs_bias = (
+                        net.obs_embedding.observation_embedding.bias
+                    )
+                    seq_len = obs.size(1)
+                    if shift < seq_len:
+                        next_obs_embed = T.cat(
+                            (
+                                obs_embed[:, shift:],
+                                obs_bias.view(1, 1, -1).expand(
+                                    obs.size(0), shift, -1
+                                ),
+                            ),
+                            dim=1,
+                        )
+                    else:
+                        next_obs_embed = obs_bias.view(
+                            1, 1, -1
+                        ).expand(obs.size(0), seq_len, -1)
+                q_values, extras = net(
+                    obs,
+                    acts,
+                    precomputed_obs_embedding=obs_embed,
+                    return_extras=True,
+                    capture_attention=False,
+                    compute_aux_card=False,
+                )
+                with T.no_grad():
+                    online_next_q = net(
+                        next_obs,
+                        next_acts,
+                        precomputed_obs_embedding=next_obs_embed,
+                    )
+            else:
+                q_values, extras = net(
+                    obs,
+                    acts,
+                    return_extras=True,
+                    capture_attention=False,
+                    compute_aux_card=False,
+                )
+                with T.no_grad():
+                    online_next_q = net(next_obs, next_acts)
+            entropies = (
+                tuple(extras["attention_entropies"])
+                if use_entropy
+                else ()
+            )
+            hidden_state = (
+                extras["hidden_state"] if use_aux else q_values
+            )
+            return q_values, online_next_q, entropies, hidden_state
+
+        return T.compile(extras_function, dynamic=False)
+
     def forward_pair_with_extras(
         self,
         forward_nn,
@@ -196,8 +267,82 @@ class CompiledEngine:
         next_actions: T.Tensor,
         valid_lengths: T.Tensor | None = None,
         capture_attention: bool = False,
+        compute_aux_card: bool = True,
     ) -> tuple[T.Tensor, T.Tensor, dict]:
         share = self.can_share_obs_embedding(forward_nn)
+        use_entropy = bool(
+            getattr(forward_nn, "use_attention_entropy", False)
+        )
+        use_aux = bool(getattr(forward_nn, "aux_card_task", False))
+        if (
+            self.precision.amp_nn is not None
+            and not capture_attention
+            and not self._extras_compiled_disabled
+        ):
+            key = (
+                observations.shape[0],
+                observations.shape[1],
+                int(share),
+                int(use_entropy),
+                int(use_aux),
+            )
+            entry = self._compiled_extras_cache.get(key)
+            if entry is None:
+                count = self._extras_call_counts.get(key, 0) + 1
+                self._extras_call_counts[key] = count
+                if count >= 64 and len(self._compiled_extras_cache) < 4:
+                    try:
+                        self._prepare_env()
+                        entry = self._compile_extras_function(
+                            forward_nn, share, use_entropy, use_aux
+                        )
+                    except Exception:
+                        entry = False
+                        self._extras_compiled_disabled = True
+                    self._compiled_extras_cache[key] = entry
+                else:
+                    entry = False
+            if entry:
+                try:
+                    (
+                        q_values,
+                        online_next_q,
+                        entropies,
+                        hidden_state,
+                    ) = entry(
+                        observations,
+                        actions,
+                        next_observations,
+                        next_actions,
+                    )
+                except Exception:
+                    self._compiled_extras_cache[key] = False
+                    self._extras_compiled_disabled = True
+                else:
+                    extras = {}
+                    if entropies:
+                        extras["attention_entropies"] = list(entropies)
+                    if use_aux:
+                        extras["hidden_state"] = hidden_state
+                        if compute_aux_card:
+                            positions = forward_nn.aux_card_position_indices(
+                                hidden_state.size(1), hidden_state.device
+                            )
+                            selected = (
+                                hidden_state
+                                if positions is None
+                                else hidden_state.index_select(1, positions)
+                            )
+                            logits = forward_nn.aux_card_head(selected)
+                            extras["aux_card_logits"] = logits.view(
+                                hidden_state.size(0),
+                                selected.size(1),
+                                forward_nn.aux_card_slot_count,
+                                forward_nn.aux_card_types,
+                            )
+                            if positions is not None:
+                                extras["aux_card_positions"] = positions
+                    return q_values, online_next_q, extras
         if share:
             obs_embed = forward_nn.encode_observations(observations)
             with T.no_grad():
@@ -225,6 +370,7 @@ class CompiledEngine:
                 return_extras=True,
                 capture_attention=capture_attention,
                 valid_lengths=valid_lengths,
+                compute_aux_card=compute_aux_card,
             )
             with T.no_grad():
                 online_next_q = forward_nn(
@@ -239,6 +385,7 @@ class CompiledEngine:
             return_extras=True,
             capture_attention=capture_attention,
             valid_lengths=valid_lengths,
+            compute_aux_card=compute_aux_card,
         )
         with T.no_grad():
             online_next_q = forward_nn(next_observations, next_actions)

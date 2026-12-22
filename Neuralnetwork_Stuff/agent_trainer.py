@@ -14,6 +14,7 @@ from Agent.dtqn import build_card_belief, update_known_cards
 from Network import DTQN, QNetwork, resolve_device
 from Neuralnetwork_Stuff import CONFIG, TensorMetricBoard
 from Gymnasium import KripsEnv,RandomBot
+from Gymnasium.vectorized_krips import VectorizedKripsEnv
 
 from Transitions import Episode, EpisodeService, HistoryBuffer, Transition
 
@@ -38,6 +39,11 @@ class AgentTrainer:
         self.tensorboard: TensorMetricBoard = TensorMetricBoard(configs["tensorboard_log_dir"])
         self.update_step: int = 0
         self._disable_collection_pipeline: bool = False
+        self._vectorized_env: VectorizedKripsEnv | None = None
+        self._vectorized_env_key = None
+        self._vectorized_selection_agent: Agent | None = None
+        self._vectorized_selection_key = None
+        self._collection_reference_agent: Agent | None = None
         self.history_buffer: HistoryBuffer = (
             history_buffer
             if history_buffer is not None
@@ -56,8 +62,406 @@ class AgentTrainer:
 
 
 
+    def _get_vectorized_env(self, configs: dict) -> VectorizedKripsEnv:
+        batch_size = int(configs["collection_batch_size"])
+        device = resolve_device(configs.get("device", "auto"))
+        max_episode_steps = configs.get("max_episode_steps")
+        reward_items = tuple(sorted(configs["reward"].items()))
+        compile_enabled = bool(configs.get("vectorized_compile", True))
+        key = (
+            batch_size,
+            str(device),
+            max_episode_steps,
+            reward_items,
+            compile_enabled,
+        )
+        if self._vectorized_env is None or self._vectorized_env_key != key:
+            env = VectorizedKripsEnv(
+                batch_size=batch_size,
+                device=device,
+                max_episode_steps=max_episode_steps,
+                reward_config=configs["reward"],
+            )
+            if compile_enabled and device.type == "xpu":
+                env.enable_compile()
+            self._vectorized_env = env
+            self._vectorized_env_key = key
+        return self._vectorized_env
+
+    def _vectorized_known_cards(
+        self,
+        env: VectorizedKripsEnv,
+        known_mask: T.Tensor,
+        actor_rows: T.Tensor,
+    ) -> T.Tensor:
+        visible = env.visible_card_mask()
+        return known_mask | (visible & actor_rows.unsqueeze(1))
+
+    def run_agent_batched_vectorized(self, configs: dict = CONFIG):
+        batch_size: int = int(configs["collection_batch_size"])
+        epsilon = float(configs["epsilon"])
+        device = resolve_device(configs.get("device", "auto"))
+        env = self._get_vectorized_env(configs)
+        dtqn_config = configs.get("dtqn", {})
+        agent_class = self._get_agent_class(configs)
+        selection_key = (
+            agent_class,
+            str(device),
+            configs["observation_size"],
+            configs["action_count"],
+            repr(dtqn_config),
+        )
+        reference_agent = self._collection_reference_agent
+        agent = None
+        if self._vectorized_selection_key == selection_key:
+            agent = self._vectorized_selection_agent
+        if agent is None:
+            agent = self._create_agent(configs, training=False)
+            self._vectorized_selection_agent = agent
+            self._vectorized_selection_key = selection_key
+        if reference_agent is not None:
+            agent.nn.load_state_dict(reference_agent.nn.state_dict())
+        else:
+            state_path = os.path.join(
+                configs["savestate_dir"], configs["nn_file_path"]
+            )
+            try:
+                state = T.load(
+                    state_path, map_location=next(agent.nn.parameters()).device
+                )
+                agent.nn.load_state_dict(state)
+            except (FileNotFoundError, RuntimeError):
+                pass
+        sync_from_master = getattr(agent.precision, "sync_from_master", None)
+        if callable(sync_from_master):
+            sync_from_master()
+        self.current_playing_agent = agent
+        if hasattr(agent, "init_gpu_selection_cache"):
+            agent.init_gpu_selection_cache(batch_size)
+        if (
+            configs.get("vectorized_compile", True)
+            and device.type == "xpu"
+            and hasattr(agent, "enable_compiled_selection")
+        ):
+            try:
+                agent.enable_compiled_selection()
+            except Exception as error:
+                print(f"Selection compile disabled: {error}")
+        aux_card_enabled = bool(dtqn_config.get("aux_card_task", False))
+        aux_stock_depth = int(dtqn_config.get("aux_card_stock_depth", 35))
+        aux_reserve_depth = int(dtqn_config.get("aux_card_reserve_depth", 13))
+        first_episode_number = self.episode_service.next_episode_id()
+        base_seed = configs.get("seed")
+        if base_seed is None:
+            base_seed = random.randrange(2 ** 32 - batch_size - 1)
+        seeds = [int(base_seed) + index for index in range(batch_size)]
+        observations = env.reset(seeds=seeds)
+        info = env.current_info()
+        legal_mask = info["legal_mask"]
+        player_number = info["player_number"]
+        active = T.ones(batch_size, dtype=T.bool, device=device)
+        observations = observations.to(device)
+        max_steps = configs.get("max_episode_steps")
+        capacity = int(max_steps) + 2 if max_steps is not None else 4096
+        obs_dim = int(configs["observation_size"])
+        action_count = int(configs["action_count"])
+        buffers = {
+            "obs": T.zeros(
+                (capacity, batch_size, obs_dim), dtype=T.int8, device=device
+            ),
+            "legal": T.zeros(
+                (capacity, batch_size, action_count),
+                dtype=T.bool,
+                device=device,
+            ),
+            "action": T.zeros(
+                (capacity, batch_size), dtype=T.int16, device=device
+            ),
+            "reward": T.zeros(
+                (capacity, batch_size), dtype=T.float32, device=device
+            ),
+            "terminated": T.zeros(
+                (capacity, batch_size), dtype=T.bool, device=device
+            ),
+            "truncated": T.zeros(
+                (capacity, batch_size), dtype=T.bool, device=device
+            ),
+            "actor": T.zeros(
+                (capacity, batch_size), dtype=T.int8, device=device
+            ),
+            "off_turn": T.zeros(
+                (capacity, batch_size), dtype=T.bool, device=device
+            ),
+            "move": T.zeros(
+                (capacity, batch_size), dtype=T.int32, device=device
+            ),
+        }
+        slot_count = 2 * (aux_stock_depth + aux_reserve_depth)
+        aux_slots_buffer = None
+        aux_unseen_buffer = None
+        known_mask = None
+        if aux_card_enabled:
+            aux_slots_buffer = T.zeros(
+                (capacity, batch_size, slot_count),
+                dtype=T.int8,
+                device=device,
+            )
+            aux_unseen_buffer = T.zeros(
+                (capacity, batch_size, 52), dtype=T.int8, device=device
+            )
+            known_mask = T.zeros(
+                (batch_size, 104), dtype=T.bool, device=device
+            )
+        lengths = T.zeros(batch_size, dtype=T.long, device=device)
+        phase_index = 0
+        off_normal = T.zeros(batch_size, dtype=T.bool, device=device)
+        while True:
+            if not bool(active.any().item()):
+                break
+            if phase_index >= capacity:
+                raise RuntimeError(
+                    "vectorized rollout exceeded episode buffer capacity"
+                )
+            active_normal = active
+            agent_normal = active_normal & (player_number == 1)
+            bot_normal = active_normal & (player_number == 2)
+            if aux_card_enabled:
+                known_mask = self._vectorized_known_cards(
+                    env, known_mask, agent_normal
+                )
+                belief_slots, belief_unseen = env.card_belief_tensors(
+                    known_mask, aux_stock_depth, aux_reserve_depth
+                )
+                aux_slots_buffer[phase_index] = belief_slots
+                aux_unseen_buffer[phase_index] = belief_unseen
+            agent_actions = agent.select_action_gpu(
+                observations, legal_mask, agent_normal, epsilon
+            )
+            bot_actions = env.sample_legal_actions(legal_mask)
+            actions_normal = T.where(
+                agent_normal, agent_actions, bot_actions
+            )
+            buffers["obs"][phase_index] = observations
+            buffers["legal"][phase_index] = legal_mask
+            buffers["move"][phase_index] = env.move_count
+            buffers["actor"][phase_index] = T.where(
+                active_normal,
+                player_number.to(T.int8),
+                T.zeros(batch_size, dtype=T.int8, device=device),
+            )
+            buffers["off_turn"][phase_index] = off_normal
+            player_before = player_number
+            result = env.step(
+                actions_normal,
+                off_turn=off_normal,
+                active_mask=active_normal,
+            )
+            terminated = result["terminated"]
+            truncated = result["truncated"]
+            buffers["action"][phase_index] = T.where(
+                active_normal,
+                actions_normal.to(T.int16),
+                T.zeros(batch_size, dtype=T.int16, device=device),
+            )
+            buffers["reward"][phase_index] = result["rewards"]
+            buffers["terminated"][phase_index] = terminated & active_normal
+            buffers["truncated"][phase_index] = truncated & active_normal
+            lengths = lengths + active_normal.long()
+            phase_index += 1
+            observations = result["observations"]
+            legal_mask = result["legal_mask"]
+            player_number = result["player_number"]
+            active_after_normal = (
+                active_normal & ~(terminated | truncated)
+            )
+            if bool(active_after_normal.any().item()):
+                if phase_index >= capacity:
+                    raise RuntimeError(
+                        "vectorized rollout exceeded episode buffer capacity"
+                    )
+                actor_off = T.where(
+                    player_before == 1,
+                    T.ones(batch_size, dtype=T.int8, device=device) * 2,
+                    T.where(
+                        player_before == 2,
+                        T.ones(batch_size, dtype=T.int8, device=device),
+                        T.zeros(batch_size, dtype=T.int8, device=device),
+                    ),
+                )
+                agent_off = active_after_normal & (actor_off == 1)
+                bot_off = active_after_normal & (actor_off == 2)
+                if aux_card_enabled:
+                    known_mask = self._vectorized_known_cards(
+                        env, known_mask, agent_off
+                    )
+                    belief_slots, belief_unseen = env.card_belief_tensors(
+                        known_mask, aux_stock_depth, aux_reserve_depth
+                    )
+                    aux_slots_buffer[phase_index] = belief_slots
+                    aux_unseen_buffer[phase_index] = belief_unseen
+                agent_off_actions = agent.select_action_gpu(
+                    observations, legal_mask, agent_off, epsilon
+                )
+                bot_off_actions = env.sample_legal_actions(legal_mask)
+                actions_off = T.where(
+                    agent_off, agent_off_actions, bot_off_actions
+                )
+                buffers["obs"][phase_index] = observations
+                buffers["legal"][phase_index] = legal_mask
+                buffers["move"][phase_index] = env.move_count
+                buffers["actor"][phase_index] = T.where(
+                    active_after_normal,
+                    actor_off,
+                    T.zeros(batch_size, dtype=T.int8, device=device),
+                )
+                buffers["off_turn"][phase_index] = active_after_normal
+                result = env.step(
+                    actions_off,
+                    off_turn=active_after_normal,
+                    active_mask=active_after_normal,
+                )
+                terminated = result["terminated"]
+                truncated = result["truncated"]
+                buffers["action"][phase_index] = T.where(
+                    active_after_normal,
+                    actions_off.to(T.int16),
+                    T.zeros(batch_size, dtype=T.int16, device=device),
+                )
+                buffers["reward"][phase_index] = result["rewards"]
+                buffers["terminated"][phase_index] = (
+                    terminated & active_after_normal
+                )
+                buffers["truncated"][phase_index] = (
+                    truncated & active_after_normal
+                )
+                lengths = lengths + active_after_normal.long()
+                phase_index += 1
+                observations = result["observations"]
+                legal_mask = result["legal_mask"]
+                player_number = result["player_number"]
+                active = active_after_normal & ~(terminated | truncated)
+            else:
+                active = active_after_normal
+
+        lengths_np = lengths.cpu().numpy()
+        max_len = int(lengths_np.max()) if lengths_np.size else 0
+        obs_np = (
+            buffers["obs"][:max_len].permute(1, 0, 2).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0, obs_dim), dtype=np.int8)
+        )
+        legal_np = (
+            buffers["legal"][:max_len].permute(1, 0, 2).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0, action_count), dtype=bool)
+        )
+        action_np = (
+            buffers["action"][:max_len].permute(1, 0).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0), dtype=np.int16)
+        )
+        reward_np = (
+            buffers["reward"][:max_len].permute(1, 0).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0), dtype=np.float32)
+        )
+        terminated_np = (
+            buffers["terminated"][:max_len].permute(1, 0).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0), dtype=bool)
+        )
+        truncated_np = (
+            buffers["truncated"][:max_len].permute(1, 0).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0), dtype=bool)
+        )
+        actor_np = (
+            buffers["actor"][:max_len].permute(1, 0).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0), dtype=np.int8)
+        )
+        off_np = (
+            buffers["off_turn"][:max_len].permute(1, 0).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0), dtype=bool)
+        )
+        move_np = (
+            buffers["move"][:max_len].permute(1, 0).cpu().numpy()
+            if max_len
+            else np.zeros((batch_size, 0), dtype=np.int32)
+        )
+        aux_slots_np = None
+        aux_unseen_np = None
+        if aux_card_enabled:
+            aux_slots_np = (
+                aux_slots_buffer[:max_len].permute(1, 0, 2).cpu().numpy()
+                if max_len
+                else np.zeros(
+                    (batch_size, 0, slot_count), dtype=np.int8
+                )
+            )
+            aux_unseen_np = (
+                aux_unseen_buffer[:max_len].permute(1, 0, 2).cpu().numpy()
+                if max_len
+                else np.zeros((batch_size, 0, 52), dtype=np.int8)
+            )
+        won1_np = env.won1.cpu().numpy()
+        won2_np = env.won2.cpu().numpy()
+        terminal_win = configs["reward"]["terminal_win"]
+        terminal_draw = configs["reward"]["terminal_draw"]
+        gamma = configs["discount_factor"]
+        for row in range(batch_size):
+            episode = Episode(
+                first_episode_number + row, seeds[row]
+            )
+            row_length = int(lengths_np[row])
+            for step_index in range(row_length):
+                actor = int(actor_np[row, step_index])
+                legal_actions = np.flatnonzero(
+                    legal_np[row, step_index]
+                ).tolist()
+                aux_belief = None
+                if aux_card_enabled and actor == 1:
+                    aux_belief = (
+                        aux_slots_np[row, step_index].copy(),
+                        aux_unseen_np[row, step_index].copy(),
+                    )
+                episode.add_new_state(
+                    obs_np[row, step_index].copy(),
+                    int(action_np[row, step_index]),
+                    legal_actions,
+                    actor,
+                    bool(off_np[row, step_index]),
+                    float(reward_np[row, step_index]),
+                    bool(terminated_np[row, step_index]),
+                    bool(truncated_np[row, step_index]),
+                    int(move_np[row, step_index]),
+                    aux_belief,
+                )
+            if bool(won1_np[row]):
+                outcome1, outcome2 = "win", "loss"
+            elif bool(won2_np[row]):
+                outcome1, outcome2 = "loss", "win"
+            else:
+                outcome1, outcome2 = "draw", "draw"
+            episode.finalize_episode(
+                outcome1, outcome2, terminal_win, terminal_draw, gamma
+            )
+            self.episode_service.save_episode(episode)
+        return self.history_buffer
+
     def run_agent_batched(self, configs: dict = CONFIG):
         batch_size: int = configs["collection_batch_size"]
+        vectorized_requested = bool(configs.get("vectorized_collection", False))
+        vectorized_min_batch = int(
+            configs.get("vectorized_min_batch_size", 256)
+        )
+        if (
+            vectorized_requested
+            and batch_size >= vectorized_min_batch
+            and issubclass(self._get_agent_class(configs), AgentDTQN)
+        ):
+            return self.run_agent_batched_vectorized(configs)
         epsilon = configs["epsilon"]
         agent: Agent = self._create_agent(configs, training=False)
         self.current_playing_agent = agent
@@ -394,7 +798,11 @@ class AgentTrainer:
             round_config = dict(configs, seed=seed, epsilon=epsilon)
             previous_episodes = len(self.history_buffer.history)
             collection_start = time.perf_counter()
-            self.run_agent_batched(round_config)
+            self._collection_reference_agent = training_agent
+            try:
+                self.run_agent_batched(round_config)
+            finally:
+                self._collection_reference_agent = None
             collection_end = time.perf_counter()
             self._log_collection_monitoring(round_index)
             new_episodes = self.history_buffer.history[previous_episodes:]
@@ -501,6 +909,10 @@ class AgentTrainer:
         window_total = 0
         if uses_sequences:
             total_loss_tensor = None
+            window_aux_sums: dict[str, float] = {}
+            window_aux_counts: dict[str, int] = {}
+            window_component_sums: dict[str, float] = {}
+            window_component_counts: dict[str, int] = {}
             monitor = getattr(agent, "monitor", None)
             probe_rng = None
             if monitor is not None and getattr(monitor, "enabled", False):
@@ -509,6 +921,13 @@ class AgentTrainer:
                 batch = random.sample(
                     transitions, min(configs["batch_size"], len(transitions))
                 )
+                collect_diagnostics = (
+                    (self.update_step + 1) % log_every == 0
+                )
+                if hasattr(agent, "collect_aux_metrics"):
+                    agent.collect_aux_metrics = collect_diagnostics
+                if hasattr(agent, "collect_loss_metrics"):
+                    agent.collect_loss_metrics = collect_diagnostics
                 loss = agent.compute_loss(batch)
                 agent.update_network(loss)
                 agent.num_train_steps += 1
@@ -522,6 +941,25 @@ class AgentTrainer:
                 )
                 loss_value = float(detached.item())
                 window_losses.append(loss_value)
+                aux_metrics = getattr(agent, "last_aux_metrics", None)
+                if aux_metrics:
+                    for aux_key, aux_value in aux_metrics.items():
+                        window_aux_sums[aux_key] = (
+                            window_aux_sums.get(aux_key, 0.0) + float(aux_value)
+                        )
+                        window_aux_counts[aux_key] = (
+                            window_aux_counts.get(aux_key, 0) + 1
+                        )
+                loss_metrics = getattr(agent, "last_loss_metrics", None)
+                if loss_metrics:
+                    for component_key, component_value in loss_metrics.items():
+                        window_component_sums[component_key] = (
+                            window_component_sums.get(component_key, 0.0)
+                            + float(component_value)
+                        )
+                        window_component_counts[component_key] = (
+                            window_component_counts.get(component_key, 0) + 1
+                        )
                 if new_episode_ids:
                     window_new += sum(
                         1
@@ -545,9 +983,31 @@ class AgentTrainer:
                             else None
                         ),
                     )
+                    if window_aux_sums:
+                        self.tensorboard.log_train_aux(
+                            self.update_step,
+                            {
+                                key: window_aux_sums[key]
+                                / window_aux_counts[key]
+                                for key in window_aux_sums
+                            },
+                        )
+                    if window_component_sums:
+                        self.tensorboard.log_train_components(
+                            self.update_step,
+                            {
+                                key: window_component_sums[key]
+                                / window_component_counts[key]
+                                for key in window_component_sums
+                            },
+                        )
                     window_losses = []
                     window_new = 0
                     window_total = 0
+                    window_aux_sums = {}
+                    window_aux_counts = {}
+                    window_component_sums = {}
+                    window_component_counts = {}
                 if (
                     probe_rng is not None
                     and monitor.config.probe_interval > 0
@@ -668,6 +1128,10 @@ class AgentTrainer:
             ),
             loss=configs.get("loss", "mse"),
             aux_loss_weight=dtqn_config.get("aux_loss_weight", 0.0),
+            aux_known_loss_weight=dtqn_config.get(
+                "aux_known_loss_weight", 1.0
+            ),
+            aux_task_interval=dtqn_config.get("aux_task_interval", 1),
             monitor=dtqn_config.get("monitor"),
             window_size=dtqn_config.get("window_size", 0),
             deep_window_size=dtqn_config.get("deep_window_size", 0),
@@ -751,6 +1215,9 @@ class AgentTrainer:
             aux_card_hidden=dtqn_config.get("aux_card_hidden", 64),
             aux_card_stock_depth=dtqn_config.get("aux_card_stock_depth", 35),
             aux_card_reserve_depth=dtqn_config.get("aux_card_reserve_depth", 13),
+            aux_card_position_stride=dtqn_config.get(
+                "aux_card_position_stride", 1
+            ),
         )
         return network.to(resolve_device(configs.get("device", "auto")))
 

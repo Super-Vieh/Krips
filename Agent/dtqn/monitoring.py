@@ -5,7 +5,7 @@ from dataclasses import dataclass, fields
 import numpy as np
 import torch as T
 
-from Agent.dtqn.cards import card_distribution_loss
+from Agent.dtqn.cards import card_distribution_loss, select_aux_targets
 
 
 @dataclass
@@ -152,6 +152,10 @@ def compute_attention_metrics(
         if not stats:
             continue
         for key, value in stats.items():
+            if isinstance(value, T.Tensor) and value.numel() > 1:
+                continue
+            if isinstance(value, np.ndarray) and value.size > 1:
+                continue
             number = _to_float(value)
             metrics[f"attn/layer{layer_index}/{key}"] = number
             aggregates.setdefault(key, []).append(number)
@@ -171,6 +175,23 @@ def compute_attention_metrics(
     return metrics
 
 
+def compute_attention_histograms(
+    layer_stats: list[dict | None],
+) -> dict:
+    histograms: dict[str, np.ndarray] = {}
+    for layer_index, stats in enumerate(layer_stats):
+        if not stats:
+            continue
+        for key, value in stats.items():
+            if isinstance(value, T.Tensor) and value.numel() > 1:
+                histograms[f"attn/layer{layer_index}/{key}"] = (
+                    value.detach().float().cpu().numpy()
+                )
+            elif isinstance(value, np.ndarray) and value.size > 1:
+                histograms[f"attn/layer{layer_index}/{key}"] = value
+    return histograms
+
+
 class MonitoringSuite:
     def __init__(self, config=None) -> None:
         self.config = MonitoringConfig.from_value(config)
@@ -179,6 +200,7 @@ class MonitoringSuite:
         self._collection_calls: int = 0
         self.events: list[str] = []
         self.jsonl_path: str | None = None
+        self._pending_histograms: dict[str, np.ndarray] = {}
 
     @property
     def enabled(self) -> bool:
@@ -197,6 +219,54 @@ class MonitoringSuite:
             )
             self._collection_counts[name] = self._collection_counts.get(name, 0) + 1
 
+    def collection_sample_due(self) -> bool:
+        if not self.enabled or self.config.collection_sample_every <= 0:
+            return False
+        self._collection_calls += 1
+        return (
+            self._collection_calls % self.config.collection_sample_every == 0
+        )
+
+    def on_q_last_masks(
+        self,
+        q_last,
+        legal_mask,
+        epsilon: float,
+        selected_actions,
+    ) -> None:
+        q = _tensor_to_numpy(q_last)
+        if q.ndim != 2:
+            return
+        if isinstance(legal_mask, T.Tensor):
+            mask = legal_mask.detach().cpu().numpy().astype(bool)
+        else:
+            mask = np.asarray(legal_mask, dtype=bool)
+        if mask.shape != q.shape:
+            return
+        if isinstance(selected_actions, T.Tensor):
+            selected = (
+                selected_actions.detach().cpu().numpy().astype(np.int64)
+            )
+        else:
+            selected = np.asarray(selected_actions, dtype=np.int64)
+        metrics = compute_q_metrics(
+            q, mask, gap_threshold=self.config.gap_threshold
+        )
+        metrics["q_epsilon"] = float(epsilon)
+        if selected.size:
+            valid = (selected >= 0) & (selected < q.shape[1])
+            rows = np.arange(min(selected.shape[0], q.shape[0]))
+            if valid.shape[0] >= rows.shape[0]:
+                valid = valid[: rows.shape[0]]
+                values = q[
+                    rows,
+                    selected[: rows.shape[0]].clip(0, q.shape[1] - 1),
+                ]
+                values = values[valid[: rows.shape[0]]]
+                if values.size:
+                    metrics["q_selected_mean"] = float(values.mean())
+        self._accumulate_collection("collection/", metrics)
+
     def on_q_last(
         self,
         q_last,
@@ -204,10 +274,7 @@ class MonitoringSuite:
         epsilon: float,
         selected_actions: list[int],
     ) -> None:
-        if not self.enabled or self.config.collection_sample_every <= 0:
-            return
-        self._collection_calls += 1
-        if self._collection_calls % self.config.collection_sample_every != 0:
+        if not self.collection_sample_due():
             return
         q = _tensor_to_numpy(q_last)
         if q.ndim != 2:
@@ -216,22 +283,7 @@ class MonitoringSuite:
         for row, actions in enumerate(legal_actions_per_sample):
             if row < mask.shape[0] and actions:
                 mask[row, actions] = True
-        metrics = compute_q_metrics(
-            q, mask, gap_threshold=self.config.gap_threshold
-        )
-        metrics["q_epsilon"] = float(epsilon)
-        if selected_actions:
-            metrics["q_selected_mean"] = float(
-                np.mean(
-                    [
-                        q[row, action]
-                        for row, action in enumerate(selected_actions)
-                        if row < q.shape[0]
-                        and 0 <= action < q.shape[1]
-                    ]
-                )
-            )
-        self._accumulate_collection("collection/", metrics)
+        self.on_q_last_masks(q_last, mask, epsilon, selected_actions)
 
     def pop_collection_metrics(self) -> dict:
         result = {}
@@ -361,16 +413,8 @@ class MonitoringSuite:
                     q_flat,
                     legal_flat,
                     q_target=target_flat,
+                    td_error=td_values[valid_positions],
                     gap_threshold=self.config.gap_threshold,
-                )
-                q_metrics.update(
-                    compute_q_metrics(
-                        q_last,
-                        legal_last,
-                        q_target=target_last,
-                        td_error=td_values.reshape(-1),
-                        gap_threshold=self.config.gap_threshold,
-                    )
                 )
                 for key, value in q_metrics.items():
                     metrics[f"q/{key}"] = value
@@ -402,15 +446,52 @@ class MonitoringSuite:
                             self.config.entropy_collapse_threshold,
                         )
                     )
+                    self._pending_histograms = compute_attention_histograms(
+                        extras["attention_stats"]
+                    )
+                temperature_log = getattr(
+                    forward_nn,
+                    "attention_entropy_temperature",
+                    None,
+                )
+                if temperature_log is not None:
+                    temperature = T.exp(temperature_log).clamp(
+                        min=forward_nn.attention_entropy_temperature_min,
+                        max=forward_nn.attention_entropy_temperature_max,
+                    )
+                    metrics["attn/tql_temperature"] = _to_float(
+                        temperature.mean()
+                    )
+                    if temperature.ndim == 2:
+                        for layer_index in range(temperature.size(0)):
+                            metrics[
+                                f"attn/layer{layer_index}/tql_temperature_other"
+                            ] = _to_float(temperature[layer_index, 0])
+                            metrics[
+                                f"attn/layer{layer_index}/tql_temperature_last"
+                            ] = _to_float(temperature[layer_index, 1])
+                    metrics["attn/tql_target_fraction"] = float(
+                        forward_nn.attention_entropy_target_fraction
+                    )
                 if (
                     agent.aux_card_task
                     and "aux_card_logits" in extras
                     and tensors.aux_card_slots is not None
                 ):
-                    _, card_metrics = card_distribution_loss(
-                        extras["aux_card_logits"],
+                    card_slots, card_unseen = select_aux_targets(
                         tensors.aux_card_slots,
                         tensors.aux_card_unseen,
+                        extras.get("aux_card_positions"),
+                    )
+                    _, card_metrics = card_distribution_loss(
+                        extras["aux_card_logits"],
+                        card_slots,
+                        card_unseen,
+                        known_weight=getattr(
+                            agent,
+                            "aux_known_loss_weight",
+                            1.0,
+                        ),
                     )
                     for key, value in card_metrics.items():
                         metrics[f"aux/card_{key}"] = value
@@ -424,8 +505,14 @@ class MonitoringSuite:
                         hidden_float.std(dim=-1).mean()
                     )
                     if "aux_card_logits" in extras:
-                        expected_logits = forward_nn.aux_card_head(
+                        positions = extras.get("aux_card_positions")
+                        hidden_for_aux = (
                             hidden_state
+                            if positions is None
+                            else hidden_state.index_select(1, positions)
+                        )
+                        expected_logits = forward_nn.aux_card_head(
+                            hidden_for_aux
                         ).view_as(extras["aux_card_logits"])
                         metrics["hidden/aux_head_consistency"] = float(
                             T.allclose(
@@ -505,6 +592,12 @@ class MonitoringSuite:
             tagged["monitor/round_index"] = float(round_index)
         if hasattr(tensorboard, "log_monitor"):
             tensorboard.log_monitor(step, tagged)
+        if self._pending_histograms and hasattr(
+            tensorboard, "log_monitor_histogram"
+        ):
+            for name, values in self._pending_histograms.items():
+                tensorboard.log_monitor_histogram(step, name, values)
+            self._pending_histograms = {}
         if self.config.jsonl:
             directory = getattr(tensorboard, "file_dir", None)
             if directory is not None:

@@ -16,6 +16,7 @@ from .cards import (
 from .monitoring import (
     MonitoringConfig,
     MonitoringSuite,
+    compute_attention_histograms,
     compute_attention_metrics,
     compute_q_metrics,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "PrecisionBridge",
     "SequencePreparer",
     "WindowedTargetProvider",
+    "compute_attention_histograms",
     "compute_attention_metrics",
     "build_card_belief",
     "card_distribution_loss",

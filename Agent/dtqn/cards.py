@@ -106,57 +106,93 @@ def build_card_belief(
     return slots, unseen_counts
 
 
-def card_distribution_loss(logits, slots, unseen_counts):
+def select_aux_targets(slots, unseen_counts, positions=None):
+    if positions is None:
+        return slots, unseen_counts
+    index = positions.to(device=slots.device, dtype=T.long)
+    return (
+        slots.index_select(1, index),
+        unseen_counts.index_select(1, index),
+    )
+
+
+def card_distribution_loss(
+    logits,
+    slots,
+    unseen_counts,
+    known_weight: float = 1.0,
+    compute_metrics: bool = True,
+):
     if logits is None or slots is None or unseen_counts is None:
         return None, {}
     slots = slots.to(device=logits.device, dtype=T.long)
     unseen = unseen_counts.to(device=logits.device, dtype=T.float32)
-    log_probs = F.log_softmax(logits.float(), dim=-1)
     occupied = slots != -2
     known = occupied & (slots >= 0)
     unseen_total = unseen.sum(dim=-1, keepdim=True)
     unknown = occupied & (slots == -1) & (unseen_total > 0)
     valid = known | unknown
-    metrics: dict[str, float] = {}
-    if not bool(valid.any()):
-        return logits.sum() * 0.0, metrics
-    total_loss = logits.new_zeros(())
-    if bool(known.any()):
-        safe_index = slots.clamp_min(0)
-        known_log_probs = log_probs.gather(
-            -1, safe_index.unsqueeze(-1)
-        ).squeeze(-1)
-        known_mask = known.float()
-        total_loss = total_loss - (known_log_probs * known_mask).sum()
-        with T.no_grad():
-            predicted = log_probs.argmax(dim=-1)
-            known_count = known_mask.sum().clamp_min(1.0)
-            metrics["known_accuracy"] = float(
-                ((predicted == slots) & known).sum().float() / known_count
-            )
-            metrics["known_probability"] = float(
-                known_log_probs.exp()[known].mean()
-            )
-            metrics["known_slots"] = float(known_mask.sum())
-    if bool(unknown.any()):
-        target = unseen / unseen_total.clamp_min(1.0)
-        unknown_mask = unknown.float()
-        unknown_loss = -(log_probs * target.unsqueeze(-2)).sum(dim=-1)
-        total_loss = total_loss + (unknown_loss * unknown_mask).sum()
-        with T.no_grad():
-            probs = log_probs.exp()
-            possible = (unseen > 0).float()
-            possible_mass = (probs * possible.unsqueeze(-2)).sum(dim=-1)
-            metrics["unknown_possible_probability"] = float(
-                possible_mass[unknown].mean()
-            )
-            metrics["unknown_impossible_probability"] = float(
-                (1.0 - possible_mass)[unknown].mean()
-            )
-            metrics["unknown_slots"] = float(unknown_mask.sum())
+    known_weight = float(known_weight)
+    lse = T.logsumexp(logits.float(), dim=-1)
+    safe_index = slots.clamp_min(0)
+    known_logits = (
+        logits.gather(-1, safe_index.unsqueeze(-1)).squeeze(-1).float()
+    )
+    known_log_probs = known_logits - lse
+    known_mask = known.float()
+    unknown_mask = unknown.float()
+    target = unseen / unseen_total.clamp_min(1.0)
+    expected_logits = (
+        T.matmul(logits, target.to(dtype=logits.dtype).unsqueeze(-1))
+        .squeeze(-1)
+        .float()
+    )
+    unknown_loss = lse - expected_logits
+    known_loss_tensor = -known_log_probs * known_mask
+    total_loss = (
+        known_weight * known_loss_tensor.sum()
+        + (unknown_loss * unknown_mask).sum()
+    )
     count = valid.sum().float().clamp_min(1.0)
+    if known_weight != 1.0:
+        count = (
+            known_weight * known.float().sum() + unknown.float().sum()
+        ).clamp_min(1.0)
     loss = total_loss / count
-    with T.no_grad():
-        metrics["loss"] = float(loss)
-        metrics["slots"] = float(valid.sum())
+    metrics: dict[str, float] = {}
+    if compute_metrics:
+        with T.no_grad():
+            metrics["loss"] = float(loss)
+            metrics["slots"] = float(valid.sum())
+            if bool(known.any()):
+                predicted = logits[known].argmax(dim=-1)
+                known_slots = slots[known]
+                known_count = known_mask.sum().clamp_min(1.0)
+                metrics["known_accuracy"] = float(
+                    (predicted == known_slots).float().sum() / known_count
+                )
+                metrics["known_probability"] = float(
+                    known_log_probs.exp()[known].mean()
+                )
+                metrics["known_loss"] = float(
+                    known_loss_tensor.sum() / known_count
+                )
+                metrics["known_slots"] = float(known_mask.sum())
+            if bool(unknown.any()):
+                probs = T.exp(logits.float() - lse.unsqueeze(-1))
+                possible = (unseen > 0).float()
+                possible_mass = (
+                    probs * possible.unsqueeze(-2)
+                ).sum(dim=-1)
+                unknown_count = unknown_mask.sum().clamp_min(1.0)
+                metrics["unknown_possible_probability"] = float(
+                    possible_mass[unknown].mean()
+                )
+                metrics["unknown_impossible_probability"] = float(
+                    (1.0 - possible_mass)[unknown].mean()
+                )
+                metrics["unknown_loss"] = float(
+                    (unknown_loss * unknown_mask).sum() / unknown_count
+                )
+                metrics["unknown_slots"] = float(unknown_mask.sum())
     return loss, metrics

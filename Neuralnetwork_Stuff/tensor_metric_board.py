@@ -1,4 +1,5 @@
 from torch.utils.tensorboard import SummaryWriter
+import numpy as np
 import os
 import time
 
@@ -32,6 +33,15 @@ class TensorMetricBoard:
             self.writer.add_scalar('train/loss_window_max', max_loss, step)
         if new_fraction is not None:
             self.writer.add_scalar('train/new_fraction', new_fraction, step)
+
+    def log_train_aux(self, step: int, metrics: dict) -> None:
+        for key, value in metrics.items():
+            name = key if key.startswith("card_") else f"card_{key}"
+            self.writer.add_scalar(f'train/aux/{name}', float(value), step)
+
+    def log_train_components(self, step: int, metrics: dict) -> None:
+        for key, value in metrics.items():
+            self.writer.add_scalar(f'train/components/{key}', float(value), step)
 
     def log_episode_age_loss(
         self,
@@ -72,6 +82,13 @@ class TensorMetricBoard:
 
 
 
+
+    def log_monitor_histogram(self, step: int, name: str, values) -> None:
+        tag = name if name.startswith("monitor/") else f"monitor/{name}"
+        tag = tag.replace(" ", "_").replace(":", "_")
+        array = np.asarray(values, dtype=np.float32).reshape(-1)
+        if array.size:
+            self.writer.add_histogram(tag, array, step)
 
     def close(self) -> None:
         self.writer.close()

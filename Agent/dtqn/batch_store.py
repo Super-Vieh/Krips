@@ -33,6 +33,8 @@ class BatchStore:
         self._dev_next_legal: T.Tensor | None = None
         self._dev_aux: T.Tensor | None = None
         self._dev_lengths: T.Tensor | None = None
+        self._dev_aux_slots: T.Tensor | None = None
+        self._dev_aux_unseen: T.Tensor | None = None
         self._next_obs_buf: T.Tensor | None = None
         self._next_actions_buf: T.Tensor | None = None
         self._slots_ring: list[dict] | None = None
@@ -45,6 +47,52 @@ class BatchStore:
     @property
     def slot_count(self) -> int:
         return self._slot_counter
+
+    def _resize_aux_cache(self, slots: int, length: int, device: T.device) -> None:
+        aux_slot_count = int(getattr(self.nn, "aux_card_slot_count", 0))
+        if aux_slot_count <= 0:
+            self._dev_aux_slots = None
+            self._dev_aux_unseen = None
+            return
+        card_types = int(getattr(self.nn, "aux_card_types", 52))
+        old_slots = 0
+        old_len = 0
+        if self._dev_aux_slots is not None:
+            old_slots = self._dev_aux_slots.size(0)
+            old_len = self._dev_aux_slots.size(1)
+            if old_slots >= slots and old_len >= length:
+                return
+        new_slots = max(slots, old_slots)
+        new_len = max(length, old_len)
+        new_aux_slots = T.full(
+            (new_slots, new_len, aux_slot_count),
+            -2,
+            dtype=T.int8,
+            device=device,
+        )
+        new_aux_unseen = T.zeros(
+            (new_slots, new_len, card_types), dtype=T.int8, device=device
+        )
+        if self._dev_aux_slots is not None:
+            old = self._dev_aux_slots
+            new_aux_slots[: old_slots, :old_len, : old.size(2)] = old
+            if self._dev_aux_unseen is not None:
+                old_unseen = self._dev_aux_unseen
+                new_aux_unseen[
+                    :old_slots, :old_len, : old_unseen.size(2)
+                ] = old_unseen
+        self._dev_aux_slots = new_aux_slots
+        self._dev_aux_unseen = new_aux_unseen
+
+    def _cached_aux_card_tensors(
+        self, max_len: int, slots: T.Tensor
+    ) -> tuple[T.Tensor | None, T.Tensor | None]:
+        if self._dev_aux_slots is None or self._dev_aux_unseen is None:
+            return None, None
+        return (
+            self._dev_aux_slots[:, :max_len].index_select(0, slots),
+            self._dev_aux_unseen[:, :max_len].index_select(0, slots),
+        )
 
     def bump_target_version(self) -> None:
         self.target_version += 1
@@ -129,6 +177,8 @@ class BatchStore:
         self._dev_next_legal = None
         self._dev_aux = None
         self._dev_lengths = None
+        self._dev_aux_slots = None
+        self._dev_aux_unseen = None
         self._next_obs_buf = None
         self._next_actions_buf = None
         self._pending_ring = None
@@ -176,9 +226,13 @@ class BatchStore:
                 slots,
             ) = self._build_compact_batch(sequences)
             max_len = observations.size(1)
-            card_slots, card_unseen = self._build_aux_card_tensors(
-                sequences, max_len, observations.device
+            card_slots, card_unseen = self._cached_aux_card_tensors(
+                max_len, slots
             )
+            if card_slots is None:
+                card_slots, card_unseen = self._build_aux_card_tensors(
+                    sequences, max_len, observations.device
+                )
             return BatchTensors(
                 observations=observations,
                 actions=actions,
@@ -317,7 +371,9 @@ class BatchStore:
         device: T.device,
     ) -> T.Tensor:
         count = len(pending)
-        key = (stored_len, obs_shape, action_count)
+        aux_slot_count = int(getattr(self.nn, "aux_card_slot_count", 0))
+        aux_card_types = int(getattr(self.nn, "aux_card_types", 52))
+        key = (stored_len, obs_shape, action_count, aux_slot_count, aux_card_types)
         ring = self._pending_ring
         if (
             ring is None
@@ -352,6 +408,24 @@ class BatchStore:
                     pin_memory=True,
                 )
                 lengths_pin = T.empty(capacity, dtype=T.long, pin_memory=True)
+                aux_slots_pin = (
+                    T.empty(
+                        (capacity, stored_len, aux_slot_count),
+                        dtype=T.int8,
+                        pin_memory=True,
+                    )
+                    if aux_slot_count > 0
+                    else None
+                )
+                aux_unseen_pin = (
+                    T.empty(
+                        (capacity, stored_len, aux_card_types),
+                        dtype=T.int8,
+                        pin_memory=True,
+                    )
+                    if aux_slot_count > 0
+                    else None
+                )
                 ring.append(
                     {
                         "obs_pin": obs_pin,
@@ -364,6 +438,18 @@ class BatchStore:
                         "aux_pin_np": aux_pin.numpy(),
                         "lengths_pin": lengths_pin,
                         "lengths_pin_np": lengths_pin.numpy(),
+                        "aux_slots_pin": aux_slots_pin,
+                        "aux_slots_pin_np": (
+                            aux_slots_pin.numpy()
+                            if aux_slots_pin is not None
+                            else None
+                        ),
+                        "aux_unseen_pin": aux_unseen_pin,
+                        "aux_unseen_pin_np": (
+                            aux_unseen_pin.numpy()
+                            if aux_unseen_pin is not None
+                            else None
+                        ),
                         "event": None,
                     }
                 )
@@ -386,6 +472,24 @@ class BatchStore:
                     (capacity, stored_len, 3), dtype=T.float32, device=device
                 ),
                 "lengths": T.empty(capacity, dtype=T.long, device=device),
+                "aux_slots": (
+                    T.empty(
+                        (capacity, stored_len, aux_slot_count),
+                        dtype=T.int8,
+                        device=device,
+                    )
+                    if aux_slot_count > 0
+                    else None
+                ),
+                "aux_unseen": (
+                    T.empty(
+                        (capacity, stored_len, aux_card_types),
+                        dtype=T.int8,
+                        device=device,
+                    )
+                    if aux_slot_count > 0
+                    else None
+                ),
             }
         slot = ring[self._pending_ring_cursor % len(ring)]
         self._pending_ring_cursor += 1
@@ -398,6 +502,13 @@ class BatchStore:
         aux_np = slot["aux_pin_np"][:count]
         lengths_np = slot["lengths_pin_np"][:count]
         slots_np = np.zeros(count, dtype=np.int64)
+        aux_slots_np = None
+        aux_unseen_np = None
+        if aux_slot_count > 0:
+            aux_slots_np = slot["aux_slots_pin_np"][:count]
+            aux_unseen_np = slot["aux_unseen_pin_np"][:count]
+            aux_slots_np[:] = -2
+            aux_unseen_np[:] = 0
         for row, sequence in enumerate(pending):
             length = sequence["length"]
             obs_np[row, :length] = sequence["observations"]
@@ -420,6 +531,19 @@ class BatchStore:
                 aux_np[row, length:] = 0.0
             lengths_np[row] = length
             slots_np[row] = sequence["_dtqn_slot"]
+            if aux_slot_count > 0:
+                card_slots = sequence.get("aux_card_slots")
+                card_unseen = sequence.get("aux_card_unseen")
+                if card_slots is not None:
+                    width = min(card_slots.shape[1], aux_slot_count)
+                    aux_slots_np[row, :length, :width] = card_slots[
+                        :length, :width
+                    ]
+                if card_unseen is not None:
+                    width = min(card_unseen.shape[1], aux_card_types)
+                    aux_unseen_np[row, :length, :width] = card_unseen[
+                        :length, :width
+                    ]
         dev = self._pending_stage_dev
         dev["obs"][:count].copy_(slot["obs_pin"][:count], non_blocking=True)
         dev["actions"][:count].copy_(
@@ -430,6 +554,13 @@ class BatchStore:
         dev["lengths"][:count].copy_(
             slot["lengths_pin"][:count], non_blocking=True
         )
+        if aux_slot_count > 0:
+            dev["aux_slots"][:count].copy_(
+                slot["aux_slots_pin"][:count], non_blocking=True
+            )
+            dev["aux_unseen"][:count].copy_(
+                slot["aux_unseen_pin"][:count], non_blocking=True
+            )
         event = T.xpu.Event()
         event.record(T.xpu.current_stream(device))
         slot["event"] = event
@@ -443,6 +574,13 @@ class BatchStore:
         self._dev_lengths.index_copy_(
             0, pending_slots, dev["lengths"][:count]
         )
+        if aux_slot_count > 0 and self._dev_aux_slots is not None:
+            self._dev_aux_slots.index_copy_(
+                0, pending_slots, dev["aux_slots"][:count]
+            )
+            self._dev_aux_unseen.index_copy_(
+                0, pending_slots, dev["aux_unseen"][:count]
+            )
         for sequence in pending:
             sequence["_dtqn_dev_owner"] = self._cache_owner
         return pending_slots
@@ -502,6 +640,9 @@ class BatchStore:
             self._dev_next_legal = new_next_legal
             self._dev_aux = new_aux
             self._dev_lengths = new_lengths
+        self._resize_aux_cache(
+            self._dev_obs.size(0), self._dev_obs.size(1), device
+        )
         if pending:
             if device.type == "xpu":
                 self._stage_pending(
@@ -524,6 +665,18 @@ class BatchStore:
                 aux_np = np.zeros((count, stored_len, 3), dtype=np.float32)
                 lengths_np = np.zeros(count, dtype=np.int64)
                 slots_np = np.zeros(count, dtype=np.int64)
+                aux_slot_count = int(getattr(self.nn, "aux_card_slot_count", 0))
+                aux_card_types = int(getattr(self.nn, "aux_card_types", 52))
+                aux_slots_np = (
+                    np.full((count, stored_len, aux_slot_count), -2, dtype=np.int8)
+                    if aux_slot_count > 0
+                    else None
+                )
+                aux_unseen_np = (
+                    np.zeros((count, stored_len, aux_card_types), dtype=np.int8)
+                    if aux_slot_count > 0
+                    else None
+                )
                 for row, sequence in enumerate(pending):
                     length = sequence["length"]
                     obs_np[row, :length] = sequence["observations"]
@@ -542,6 +695,19 @@ class BatchStore:
                     aux_np[row, :length, 2] = sequence["valid"]
                     lengths_np[row] = length
                     slots_np[row] = sequence["_dtqn_slot"]
+                    if aux_slot_count > 0:
+                        card_slots = sequence.get("aux_card_slots")
+                        card_unseen = sequence.get("aux_card_unseen")
+                        if card_slots is not None:
+                            width = min(card_slots.shape[1], aux_slot_count)
+                            aux_slots_np[row, :length, :width] = card_slots[
+                                :length, :width
+                            ]
+                        if card_unseen is not None:
+                            width = min(card_unseen.shape[1], aux_card_types)
+                            aux_unseen_np[row, :length, :width] = card_unseen[
+                                :length, :width
+                            ]
                 pending_slots = T.as_tensor(
                     slots_np, dtype=T.long, device=device
                 )
@@ -570,6 +736,17 @@ class BatchStore:
                     pending_slots,
                     T.as_tensor(lengths_np, dtype=T.long, device=device),
                 )
+                if aux_slot_count > 0 and self._dev_aux_slots is not None:
+                    self._dev_aux_slots.index_copy_(
+                        0,
+                        pending_slots,
+                        T.as_tensor(aux_slots_np, dtype=T.int8, device=device),
+                    )
+                    self._dev_aux_unseen.index_copy_(
+                        0,
+                        pending_slots,
+                        T.as_tensor(aux_unseen_np, dtype=T.int8, device=device),
+                    )
                 for sequence in pending:
                     sequence["_dtqn_dev_owner"] = self._cache_owner
         slots = self._slots_to_device(slots_list)

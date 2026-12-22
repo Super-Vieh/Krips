@@ -4,7 +4,7 @@ import numpy as np
 import torch as T
 
 from Agent import Agent
-from Agent.dtqn.cards import card_distribution_loss
+from Agent.dtqn.cards import card_distribution_loss, select_aux_targets
 from Agent.dtqn import (
     ActionRing,
     ActionSelector,
@@ -38,6 +38,8 @@ class AgentDTQN(Agent):
         loss_spec: LossSpec | None = None,
         action_selector: ActionSelector | None = None,
         aux_loss_weight: float = 0.0,
+        aux_known_loss_weight: float = 1.0,
+        aux_task_interval: int = 1,
         monitor=None,
         window_size: int = 0,
         deep_window_size: int = 0,
@@ -59,6 +61,12 @@ class AgentDTQN(Agent):
         self.n_steps: int = n_steps
         self.loss_name: str = loss
         self.aux_loss_weight: float = float(aux_loss_weight)
+        self.aux_known_loss_weight: float = float(aux_known_loss_weight)
+        self.aux_task_interval: int = max(1, int(aux_task_interval))
+        self.last_aux_metrics: dict[str, float] = {}
+        self.last_loss_metrics: dict[str, float] = {}
+        self.collect_aux_metrics: bool = True
+        self.collect_loss_metrics: bool = True
         self.use_attention_entropy: bool = bool(
             getattr(nn, "use_attention_entropy", False)
         )
@@ -111,6 +119,8 @@ class AgentDTQN(Agent):
         self.action_ring = ActionRing(
             nn, self.precision, self._selection_needs_eval, self.selector
         )
+        if self.monitor.enabled:
+            self.action_ring.on_gpu_q_last = self._on_monitor_q_last_gpu
         self.finite_guard = AsyncFiniteGuard()
         self.updater = GradientUpdater(
             nn,
@@ -154,6 +164,19 @@ class AgentDTQN(Agent):
             q_last, legal_actions_per_sample, epsilon, selected_actions
         )
 
+    def _on_monitor_q_last_gpu(
+        self,
+        q_last,
+        legal_mask,
+        epsilon: float,
+        selected_actions,
+    ) -> None:
+        if not self.monitor.collection_sample_due():
+            return
+        self.monitor.on_q_last_masks(
+            q_last, legal_mask, epsilon, selected_actions
+        )
+
     def probe_monitoring(self, sequences: list[dict]) -> dict:
         if not self.monitor.enabled:
             return {}
@@ -172,6 +195,23 @@ class AgentDTQN(Agent):
 
     def init_selection_cache(self, capacity: int) -> None:
         self.action_ring.init_selection_cache(capacity)
+
+    def init_gpu_selection_cache(self, capacity: int) -> None:
+        self.action_ring.init_gpu_cache(capacity)
+
+    def enable_compiled_selection(self, dynamic: bool = True) -> None:
+        self.action_ring.enable_compiled_forward(dynamic=dynamic)
+
+    def select_action_gpu(
+        self,
+        observations: T.Tensor,
+        legal_mask: T.Tensor,
+        active_mask: T.Tensor,
+        epsilon: float,
+    ) -> T.Tensor:
+        return self.action_ring.select_gpu(
+            observations, legal_mask, active_mask, epsilon
+        )
 
     def launch_action_ring(
         self,
@@ -267,6 +307,8 @@ class AgentDTQN(Agent):
     def compute_loss(self, batch: list[list[Transition]]) -> T.Tensor:
         if not batch:
             raise ValueError("Empty batch")
+        self.last_aux_metrics = {}
+        self.last_loss_metrics = {}
 
         prepared = self.sequence_preparer.prepare_batch(batch)
         sequences, counts = self.batch_store.deduplicate(prepared)
@@ -290,9 +332,17 @@ class AgentDTQN(Agent):
             sequences, observations, actions, max_len, compact
         )
         forward_nn = self.precision.forward_nn
-        use_extras = self.use_attention_entropy or (
-            self.aux_card_task and self.aux_loss_weight > 0
+        diagnostics_due = self.collect_aux_metrics or self.collect_loss_metrics
+        compute_aux_card = (
+            self.aux_card_task
+            and self.aux_loss_weight > 0
+            and (
+                self.aux_task_interval <= 1
+                or self.num_train_steps % self.aux_task_interval == 0
+                or diagnostics_due
+            )
         )
+        use_extras = self.use_attention_entropy or compute_aux_card
         if (
             compact
             and counts is None
@@ -327,6 +377,7 @@ class AgentDTQN(Agent):
                 next_observations,
                 next_actions,
                 valid_lengths=lengths_t,
+                compute_aux_card=compute_aux_card,
             )
         else:
             q_values, online_next_q = self.compiled.forward_pair(
@@ -381,26 +432,51 @@ class AgentDTQN(Agent):
         loss = self.loss_spec.aggregate_loss(
             loss_values, valid_mask, counts, full_mask, max_len
         )
+        components = {"td_loss": loss.detach()}
         if use_extras and extras is not None:
             if self.use_attention_entropy:
                 entropies = extras.get("attention_entropies")
                 if entropies is not None and entropies[0] is not None:
-                    loss = loss + forward_nn.attention_entropy_losses(
+                    attention_loss = forward_nn.attention_entropy_losses(
                         entropies, lengths_t
                     )
+                    components["attention_loss"] = attention_loss.detach()
+                    loss = loss + attention_loss
             if (
                 self.aux_card_task
                 and self.aux_loss_weight > 0
                 and "aux_card_logits" in extras
                 and tensors.aux_card_slots is not None
             ):
-                aux_loss, _ = card_distribution_loss(
-                    extras["aux_card_logits"],
+                card_slots, card_unseen = select_aux_targets(
                     tensors.aux_card_slots,
                     tensors.aux_card_unseen,
+                    extras.get("aux_card_positions"),
+                )
+                aux_loss, aux_metrics = card_distribution_loss(
+                    extras["aux_card_logits"],
+                    card_slots,
+                    card_unseen,
+                    known_weight=self.aux_known_loss_weight,
+                    compute_metrics=self.collect_aux_metrics,
                 )
                 if aux_loss is not None:
-                    loss = loss + self.aux_loss_weight * aux_loss
+                    weighted_aux = self.aux_loss_weight * aux_loss
+                    components["aux_weighted_loss"] = weighted_aux.detach()
+                    if self.collect_aux_metrics:
+                        recorded = {
+                            key: float(value)
+                            for key, value in aux_metrics.items()
+                        }
+                        recorded["weighted_loss"] = float(
+                            weighted_aux.detach()
+                        )
+                        self.last_aux_metrics = recorded
+                    loss = loss + weighted_aux
+        if self.collect_loss_metrics:
+            self.last_loss_metrics = {
+                key: float(value) for key, value in components.items()
+            }
         return loss
 
     def _per_element_loss(
