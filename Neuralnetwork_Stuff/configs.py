@@ -119,6 +119,11 @@ CONFIG: dict = {
         "batch_size": 128,
         "learning_rate": 0.0005,
         "context_stride": 25,
+        "live_generation": True,
+        "live_episodes_per_epoch": 50,
+        "validation_episodes": 50,
+        "early_stopping_patience": 5,
+        "min_delta": 0.0005,
     },
     # Logging
     "tensorboard_log_dir": "TensorMetricBoard Logs",
