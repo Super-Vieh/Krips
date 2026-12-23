@@ -27,6 +27,40 @@ _AGENT_CLASSES: dict[str, type[Agent]] = {
 }
 
 
+def _left_skew_weights(
+    progress_values,
+    alpha: float,
+    beta: float,
+    phase: float,
+):
+    values = np.asarray(progress_values, dtype=np.float64)
+    finite = np.isfinite(values)
+    clipped = np.clip(
+        np.where(finite, np.clip(values, 0.0, 1.0), 0.5),
+        1e-4,
+        1.0 - 1e-4,
+    )
+    alpha = max(1e-3, float(alpha))
+    beta = max(1e-3, float(beta))
+    log_weights = (alpha - 1.0) * np.log(clipped) + (
+        beta - 1.0
+    ) * np.log(1.0 - clipped)
+    log_weights = log_weights - np.max(log_weights)
+    weights = np.exp(log_weights)
+    mean_weight = float(weights.mean())
+    if not np.isfinite(mean_weight) or mean_weight <= 0.0:
+        weights = np.ones_like(weights)
+    else:
+        weights = weights / mean_weight
+    phase = float(np.clip(phase, 0.0, 1.0))
+    mixed = (1.0 - phase) * weights + phase
+    mixed = np.maximum(mixed, 1e-12)
+    total = float(mixed.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return np.full(len(values), 1.0 / max(1, len(values)))
+    return mixed / total
+
+
 class AgentTrainer:
     def __init__(
         self,
@@ -45,6 +79,11 @@ class AgentTrainer:
         self._vectorized_selection_agent: Agent | None = None
         self._vectorized_selection_key = None
         self._collection_reference_agent: Agent | None = None
+        self._curriculum_rng = None
+        self._curriculum_aux_rng = None
+        self._curriculum_round_index: int | None = None
+        self._curriculum_total_rounds: int = 1
+        self._last_curriculum_phase: float | None = None
         self.history_buffer: HistoryBuffer = (
             history_buffer
             if history_buffer is not None
@@ -879,12 +918,22 @@ class AgentTrainer:
                         stride,
                         future_steps=agent.n_steps,
                     )
+                    position_by_id = {
+                        id(transition): index
+                        for index, transition in enumerate(raw_sequence)
+                    }
                     sequences = []
                     for window, future in windows:
                         prepared = agent.prepare_sequence(
                             window, cache=False, future=future
                         )
                         if prepared["valid"].any():
+                            end_index = position_by_id.get(
+                                id(window[-1]), len(raw_sequence) - 1
+                            )
+                            prepared["curriculum_progress"] = (
+                                end_index / max(1, len(raw_sequence) - 1)
+                            )
                             sequences.append(prepared)
                 episode._dtqn_sequence_cache = (cache_key, sequences)
             for sequence in sequences:
@@ -961,10 +1010,148 @@ class AgentTrainer:
             f"Loss {losses / len(episodes):.3f}"
         )
 
+    def _curriculum_phase(self, configs: dict) -> float:
+        curriculum = configs.get("curriculum", {})
+        if not curriculum.get("enabled", False):
+            return 1.0
+        anneal_fraction = max(
+            1e-6, float(curriculum.get("anneal_fraction", 0.75))
+        )
+        round_index = self._curriculum_round_index
+        total_rounds = max(1, int(self._curriculum_total_rounds))
+        if round_index is None or total_rounds <= 1:
+            progress = 0.0
+        else:
+            progress = min(
+                1.0,
+                max(0.0, float(round_index) / float(total_rounds - 1)),
+            )
+        return min(1.0, progress / anneal_fraction)
+
+    def _sample_training_sequences(
+        self,
+        transitions: list,
+        count: int,
+        configs: dict,
+    ) -> list:
+        count = min(int(count), len(transitions))
+        if count <= 0:
+            return []
+        if count >= len(transitions):
+            return random.sample(transitions, count)
+        curriculum = configs.get("curriculum", {})
+        if not curriculum.get("enabled", False):
+            return random.sample(transitions, count)
+        progress_values = []
+        for sequence in transitions:
+            value = (
+                sequence.get("curriculum_progress")
+                if isinstance(sequence, dict)
+                else None
+            )
+            progress_values.append(
+                float(value) if value is not None else 0.5
+            )
+        phase = self._curriculum_phase(configs)
+        self._last_curriculum_phase = phase
+        probabilities = _left_skew_weights(
+            progress_values,
+            float(curriculum.get("alpha", 5.0)),
+            float(curriculum.get("beta", 1.0)),
+            phase,
+        )
+        if not np.isfinite(probabilities).all() or probabilities.sum() <= 0:
+            return random.sample(transitions, count)
+        if self._curriculum_rng is None:
+            seed = curriculum.get(
+                "seed", configs.get("seed")
+            )
+            if seed is None:
+                seed = random.randrange(0, 2 ** 32)
+            self._curriculum_rng = np.random.default_rng(int(seed))
+        indices = self._curriculum_rng.choice(
+            len(transitions),
+            size=count,
+            replace=False,
+            p=probabilities,
+        )
+        return [transitions[int(index)] for index in indices]
+
+    def _sample_aux_sequences(
+        self,
+        transitions: list,
+        count: int,
+        configs: dict,
+    ) -> list:
+        count = min(int(count), len(transitions))
+        if count <= 0:
+            return []
+        curriculum = configs.get("curriculum", {})
+        if not curriculum.get("enabled", False) or count >= len(
+            transitions
+        ):
+            return random.sample(transitions, count)
+        use_mirror = bool(
+            configs.get("experimental_aux_path", {}).get(
+                "enabled", False
+            )
+        )
+        if not use_mirror:
+            if self._curriculum_aux_rng is None:
+                seed = curriculum.get(
+                    "aux_seed", configs.get("seed")
+                )
+                if seed is None:
+                    seed = random.randrange(0, 2 ** 32)
+                self._curriculum_aux_rng = np.random.default_rng(
+                    int(seed) + 1_000_003
+                )
+            indices = self._curriculum_aux_rng.choice(
+                len(transitions), size=count, replace=False
+            )
+            return [transitions[int(index)] for index in indices]
+        progress_values = []
+        for sequence in transitions:
+            value = (
+                sequence.get("curriculum_progress")
+                if isinstance(sequence, dict)
+                else None
+            )
+            progress = float(value) if value is not None else 0.5
+            progress_values.append(1.0 - progress)
+        phase = self._curriculum_phase(configs)
+        self._last_curriculum_phase = phase
+        probabilities = _left_skew_weights(
+            progress_values,
+            float(curriculum.get("alpha", 5.0)),
+            float(curriculum.get("beta", 1.0)),
+            phase,
+        )
+        if not np.isfinite(probabilities).all() or probabilities.sum() <= 0:
+            return random.sample(transitions, count)
+        if self._curriculum_aux_rng is None:
+            seed = curriculum.get("aux_seed", configs.get("seed"))
+            if seed is None:
+                seed = random.randrange(0, 2 ** 32)
+            self._curriculum_aux_rng = np.random.default_rng(
+                int(seed) + 1_000_003
+            )
+        indices = self._curriculum_aux_rng.choice(
+            len(transitions),
+            size=count,
+            replace=False,
+            p=probabilities,
+        )
+        return [transitions[int(index)] for index in indices]
+
     def train_semi_online(self, configs: dict = CONFIG) -> None:
         training_agent: Agent = self._create_agent(configs, training=True)
         epsilon = configs["epsilon"]
+        self._curriculum_total_rounds = max(
+            1, int(configs["training_rounds"])
+        )
         for round_index in range(configs["training_rounds"]):
+            self._curriculum_round_index = round_index
             seed = (
                 configs["seed"]
                 if configs["seed"] is not None
@@ -1106,9 +1293,28 @@ class AgentTrainer:
             probe_rng = None
             if monitor is not None and getattr(monitor, "enabled", False):
                 probe_rng = random.Random(monitor.config.probe_seed)
+            curriculum = configs.get("curriculum", {})
+            experimental_aux = configs.get("experimental_aux_path", {})
+            aux_separate = bool(
+                experimental_aux.get("enabled", False)
+                and getattr(agent, "aux_card_task", False)
+                and float(getattr(agent, "aux_loss_weight", 0.0)) > 0.0
+                and hasattr(agent, "compute_aux_loss")
+            )
+            aux_batch_size = max(
+                1,
+                int(
+                    experimental_aux.get(
+                        "aux_batch_size",
+                        configs.get("batch_size", 128),
+                    )
+                ),
+            )
             for update in range(updates):
-                batch = random.sample(
-                    transitions, min(configs["batch_size"], len(transitions))
+                batch = self._sample_training_sequences(
+                    transitions,
+                    configs["batch_size"],
+                    configs,
                 )
                 collect_diagnostics = (
                     (self.update_step + 1) % log_every == 0
@@ -1117,12 +1323,29 @@ class AgentTrainer:
                     agent.collect_aux_metrics = collect_diagnostics
                 if hasattr(agent, "collect_loss_metrics"):
                     agent.collect_loss_metrics = collect_diagnostics
-                loss = agent.compute_loss(batch)
-                agent.update_network(loss)
+                if aux_separate:
+                    q_loss = agent.compute_loss(batch, include_aux=False)
+                    aux_batch = self._sample_aux_sequences(
+                        transitions,
+                        aux_batch_size,
+                        configs,
+                    )
+                    aux_loss = agent.compute_aux_loss(aux_batch)
+                    update_losses = [q_loss]
+                    if aux_loss is not None:
+                        update_losses.append(aux_loss)
+                    agent.update_network(update_losses)
+                    detached = q_loss.detach()
+                    if aux_loss is not None:
+                        detached = detached + aux_loss.detach()
+                    loss = q_loss
+                else:
+                    loss = agent.compute_loss(batch)
+                    agent.update_network(loss)
+                    detached = loss.detach()
                 agent.num_train_steps += 1
                 if agent.num_train_steps % agent.target_update_frequency == 0:
                     agent.sync_target()
-                detached = loss.detach()
                 total_loss_tensor = (
                     detached
                     if total_loss_tensor is None
@@ -1226,19 +1449,30 @@ class AgentTrainer:
                 ]
                 new_loss: float | None = None
                 old_loss: float | None = None
+                diagnostic_kwargs = (
+                    {"include_aux": False} if aux_separate else {}
+                )
                 with T.no_grad():
                     if new_transitions:
                         sample = random.sample(
                             new_transitions,
                             min(configs["batch_size"], len(new_transitions)),
                         )
-                        new_loss = float(agent.compute_loss(sample).item())
+                        new_loss = float(
+                            agent.compute_loss(
+                                sample, **diagnostic_kwargs
+                            ).item()
+                        )
                     if old_transitions:
                         sample = random.sample(
                             old_transitions,
                             min(configs["batch_size"], len(old_transitions)),
                         )
-                        old_loss = float(agent.compute_loss(sample).item())
+                        old_loss = float(
+                            agent.compute_loss(
+                                sample, **diagnostic_kwargs
+                            ).item()
+                        )
                 if new_loss is not None or old_loss is not None:
                     self.tensorboard.log_episode_age_loss(
                         self.update_step, new_loss, old_loss
@@ -1412,6 +1646,20 @@ class AgentTrainer:
             aux_card_position_stride=dtqn_config.get(
                 "aux_card_position_stride", 1
             ),
+            aux_feedback_experimental=bool(
+                configs.get("experimental_aux_path", {}).get(
+                    "enabled", False
+                )
+            ),
+            aux_feedback_steps=configs.get(
+                "experimental_aux_path", {}
+            ).get("feedback_steps", 1),
+            aux_feedback_hidden=configs.get(
+                "experimental_aux_path", {}
+            ).get("feedback_hidden", 32),
+            aux_feedback_detach=configs.get(
+                "experimental_aux_path", {}
+            ).get("feedback_detach", False),
         )
         return network.to(resolve_device(configs.get("device", "auto")))
 
@@ -1419,12 +1667,37 @@ class AgentTrainer:
         network = self._create_dtqn(configs)
         full_path = os.path.join(configs["savestate_dir"], file_path)
         try:
-            state = T.load(full_path, map_location=next(network.parameters()).device)
-            network.load_state_dict(state)
+            state = T.load(
+                full_path, map_location=next(network.parameters()).device
+            )
         except FileNotFoundError:
             print(f"No savestate found for {file_path}, starting from scratch")
+            return network
+        try:
+            network.load_state_dict(state)
         except RuntimeError:
-            print(f"Incompatible savestate for {file_path}, starting from scratch")
+            if hasattr(state, "keys"):
+                model_keys = set(network.state_dict().keys())
+                state_keys = set(state.keys())
+                differing_keys = model_keys.symmetric_difference(
+                    state_keys
+                )
+                if differing_keys and all(
+                    key.startswith("aux_feedback_proj.")
+                    for key in differing_keys
+                ):
+                    try:
+                        network.load_state_dict(state, strict=False)
+                        print(
+                            f"Loaded {file_path} with experimental "
+                            "aux_feedback_proj initialized separately"
+                        )
+                        return network
+                    except RuntimeError:
+                        pass
+            print(
+                f"Incompatible savestate for {file_path}, starting from scratch"
+            )
         return network
 
     def _selection_batch(self, agent_games: list[dict], uses_sequences: bool) -> list:

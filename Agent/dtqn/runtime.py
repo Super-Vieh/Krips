@@ -214,11 +214,14 @@ class GradientUpdater:
             else T.tensor(gradient_clip_norm, dtype=T.float32, device=device)
         )
 
-    def update(self, loss: T.Tensor) -> None:
+    def update(self, loss: T.Tensor | list[T.Tensor]) -> None:
+        losses = list(loss) if isinstance(loss, (list, tuple)) else [loss]
+        losses = [item for item in losses if item is not None]
         self.finite_guard.check()
         self.optimizer.zero_grad(set_to_none=True)
         self.precision.clear_grads()
-        loss.backward()
+        for item in losses:
+            item.backward()
         self.precision.transfer_master_grads()
         if self.gradient_clip_norm is not None:
             grads = [

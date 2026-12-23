@@ -83,6 +83,10 @@ class DTQN(nn.Module):
         aux_card_reserve_depth: int = 13,
         aux_card_position_stride: int = 1,
         aux_card_types: int = 52,
+        aux_feedback_experimental: bool = False,
+        aux_feedback_steps: int = 1,
+        aux_feedback_hidden: int = 32,
+        aux_feedback_detach: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -221,6 +225,34 @@ class DTQN(nn.Module):
             )
         else:
             self.aux_card_head = None
+        self.aux_feedback_experimental = bool(aux_feedback_experimental)
+        if self.aux_feedback_experimental and not self.aux_card_task:
+            raise ValueError(
+                "aux_feedback_experimental requires aux_card_task"
+            )
+        self.aux_feedback_steps = (
+            max(1, int(aux_feedback_steps))
+            if self.aux_feedback_experimental
+            else 0
+        )
+        self.aux_feedback_detach = bool(aux_feedback_detach)
+        if self.aux_feedback_experimental:
+            feedback_input_size = (
+                self.aux_card_slot_count * self.aux_card_types
+            )
+            self.aux_feedback_proj = nn.Sequential(
+                nn.Linear(
+                    feedback_input_size,
+                    max(1, int(aux_feedback_hidden)),
+                ),
+                nn.ReLU(),
+                nn.Linear(
+                    max(1, int(aux_feedback_hidden)),
+                    inner_embed_size,
+                ),
+            )
+        else:
+            self.aux_feedback_proj = None
 
         self.bag_size = bag_size
         self.bag_attn_weights = None
@@ -340,6 +372,7 @@ class DTQN(nn.Module):
         valid_lengths: Optional[torch.Tensor] = None,
         noise_std: Optional[float] = None,
         compute_aux_card: bool = True,
+        use_aux_feedback: bool = False,
     ):
         """
         obss    is  batch x seq_len  x obs_dim
@@ -373,19 +406,63 @@ class DTQN(nn.Module):
                 action_embed[:, 0, :] = 0.0
             token_embeddings = torch.concat([action_embed, token_embeddings], dim=-1)
 
-        # [batch x seq_len x model_embed] -> [batch x seq_len x model_embed]
-        hidden = self.dropout(
-            token_embeddings + self.position_embedding()[:, :history_len, :]
+        feedback = None
+        passes = (
+            self.aux_feedback_steps
+            if self.aux_feedback_proj is not None and use_aux_feedback
+            else 0
         )
-        return_entropy = bool(return_extras and self.use_attention_entropy)
-        for layer in self.transformer_layers:
-            hidden = layer(
-                hidden,
-                noise_std=noise_std,
-                capture_attention=bool(capture_attention and return_extras),
-                return_entropy=return_entropy,
-                valid_lengths=valid_lengths,
+        for pass_index in range(passes + 1):
+            final_pass = pass_index == passes
+            pass_tokens = (
+                token_embeddings
+                if feedback is None
+                else token_embeddings + feedback
             )
+            hidden = self.dropout(
+                pass_tokens
+                + self.position_embedding()[:, :history_len, :]
+            )
+            return_entropy = bool(
+                final_pass
+                and return_extras
+                and self.use_attention_entropy
+            )
+            capture_step = bool(
+                final_pass and capture_attention and return_extras
+            )
+            for layer in self.transformer_layers:
+                hidden = layer(
+                    hidden,
+                    noise_std=noise_std,
+                    capture_attention=capture_step,
+                    return_entropy=return_entropy,
+                    valid_lengths=valid_lengths,
+                )
+            if not final_pass:
+                all_logits = self.aux_card_head(hidden)
+                all_logits = all_logits.view(
+                    hidden.size(0),
+                    history_len,
+                    self.aux_card_slot_count,
+                    self.aux_card_types,
+                )
+                feedback_distribution = torch.softmax(all_logits, dim=-1)
+                if self.aux_feedback_detach:
+                    feedback_distribution = feedback_distribution.detach()
+                projected = self.aux_feedback_proj(
+                    feedback_distribution.flatten(2)
+                )
+                if history_len > 1:
+                    feedback = torch.cat(
+                        (
+                            torch.zeros_like(projected[:, :1, :]),
+                            projected[:, :-1, :],
+                        ),
+                        dim=1,
+                    )
+                else:
+                    feedback = torch.zeros_like(projected)
         working_memory = hidden
 
         if self.bag_size > 0:

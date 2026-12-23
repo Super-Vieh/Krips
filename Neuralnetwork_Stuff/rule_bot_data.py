@@ -269,6 +269,20 @@ def build_dtqn_from_config(
         aux_card_position_stride=dtqn_config.get(
             "aux_card_position_stride", 1
         ),
+        aux_feedback_experimental=bool(
+            configs.get("experimental_aux_path", {}).get(
+                "enabled", False
+            )
+        ),
+        aux_feedback_steps=configs.get(
+            "experimental_aux_path", {}
+        ).get("feedback_steps", 1),
+        aux_feedback_hidden=configs.get(
+            "experimental_aux_path", {}
+        ).get("feedback_hidden", 32),
+        aux_feedback_detach=configs.get(
+            "experimental_aux_path", {}
+        ).get("feedback_detach", False),
     )
     return network
 

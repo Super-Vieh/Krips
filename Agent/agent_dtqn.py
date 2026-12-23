@@ -312,7 +312,11 @@ class AgentDTQN(Agent):
             q_last = q_last_tensor.float().cpu().numpy()
         return self.selector.choose(q_last, current_legal_actions, epsilon)
 
-    def compute_loss(self, batch: list[list[Transition]]) -> T.Tensor:
+    def compute_loss(
+        self,
+        batch: list[list[Transition]],
+        include_aux: bool = True,
+    ) -> T.Tensor:
         if not batch:
             raise ValueError("Empty batch")
         self.last_aux_metrics = {}
@@ -347,7 +351,8 @@ class AgentDTQN(Agent):
         forward_nn = self.precision.forward_nn
         diagnostics_due = self.collect_aux_metrics or self.collect_loss_metrics
         compute_aux_card = (
-            self.aux_card_task
+            include_aux
+            and self.aux_card_task
             and self.aux_loss_weight > 0
             and (
                 self.aux_task_interval <= 1
@@ -482,7 +487,8 @@ class AgentDTQN(Agent):
                     components["attention_loss"] = attention_loss.detach()
                     loss = loss + attention_loss
             if (
-                self.aux_card_task
+                include_aux
+                and self.aux_card_task
                 and self.aux_loss_weight > 0
                 and "aux_card_logits" in extras
                 and tensors.aux_card_slots is not None
@@ -554,6 +560,69 @@ class AgentDTQN(Agent):
                 key: float(value) for key, value in components.items()
             }
         return loss
+
+    def compute_aux_loss(
+        self,
+        batch: list[list[Transition]],
+    ) -> T.Tensor | None:
+        if (
+            not batch
+            or not self.aux_card_task
+            or self.aux_loss_weight <= 0.0
+        ):
+            return None
+        prepared = self.sequence_preparer.prepare_batch(batch)
+        sequences, _ = self.batch_store.deduplicate(prepared)
+        tensors = self.batch_store.build(sequences)
+        if (
+            tensors.aux_card_slots is None
+            or tensors.aux_card_unseen is None
+        ):
+            return None
+        observations = tensors.observations
+        actions = tensors.actions
+        max_len = tensors.max_len
+        model_actions = T.zeros_like(actions) if max_len == 1 else actions
+        forward_nn = self.precision.forward_nn
+        use_feedback = bool(
+            getattr(forward_nn, "aux_feedback_experimental", False)
+        )
+        _, extras = forward_nn(
+            observations,
+            model_actions,
+            return_extras=True,
+            compute_aux_card=True,
+            use_aux_feedback=use_feedback,
+        )
+        if "aux_card_logits" not in extras:
+            return None
+        card_slots, card_unseen = select_aux_targets(
+            tensors.aux_card_slots,
+            tensors.aux_card_unseen,
+            extras.get("aux_card_positions"),
+        )
+        aux_loss, aux_metrics = card_distribution_loss(
+            extras["aux_card_logits"],
+            card_slots,
+            card_unseen,
+            known_weight=self.aux_known_loss_weight,
+            compute_metrics=self.collect_aux_metrics,
+        )
+        if aux_loss is None:
+            return None
+        weighted_aux = self.aux_loss_weight * aux_loss
+        if self.collect_aux_metrics:
+            recorded = {
+                key: float(value) for key, value in aux_metrics.items()
+            }
+            recorded["weighted_loss"] = float(weighted_aux.detach())
+            self.last_aux_metrics = recorded
+        if self.collect_loss_metrics:
+            self.last_loss_metrics = dict(self.last_loss_metrics)
+            self.last_loss_metrics["aux_weighted_loss"] = float(
+                weighted_aux.detach()
+            )
+        return weighted_aux
 
     def apply_td_lambda(
         self,
