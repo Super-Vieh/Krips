@@ -115,7 +115,7 @@ CONFIG: dict = {
         "seed": 100000,
         "opponent": "rule_based",
         "data_path": "Savestates/rule_bot_dataset.npz",
-        "epochs": 10,
+        "epochs": 100,
         "batch_size": 128,
         "learning_rate": 0.0005,
         "context_stride": 25,
