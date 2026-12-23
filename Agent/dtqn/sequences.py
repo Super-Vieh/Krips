@@ -33,6 +33,7 @@ class SequencePreparer:
         self,
         sequence: list[Transition] | dict,
         cache: bool = True,
+        future: list[Transition] | None = None,
     ) -> dict:
         if isinstance(sequence, dict):
             if (
@@ -105,6 +106,9 @@ class SequencePreparer:
 
         next_observations = None
         next_legal_mask = None
+        future_observations = None
+        future_actions = None
+        future_legal_mask = None
         if self.n_steps == 1:
             rewards_final = rewards
             terminal = base_terminal
@@ -140,37 +144,76 @@ class SequencePreparer:
                             row, transition.next_legal_player_actions
                         ] = True
         else:
+            future_transitions = (
+                list(future) if future is not None else []
+            )
+            if future_transitions:
+                future_transitions = future_transitions[: self.n_steps]
+            future_observations = None
+            future_actions = None
+            future_legal_mask = None
+            if future_transitions:
+                future_observations = np.asarray(
+                    [transition.state for transition in future_transitions],
+                    dtype=np_dtype,
+                )
+                future_actions = np.asarray(
+                    [
+                        int(transition.action)
+                        for transition in future_transitions
+                    ],
+                    dtype=np.int64,
+                )
+                future_legal_mask = np.zeros(
+                    (len(future_transitions), action_count), dtype=bool
+                )
+                for row, transition in enumerate(future_transitions):
+                    if transition.legal_actions:
+                        future_legal_mask[
+                            row, transition.legal_actions
+                        ] = True
+            extended_rewards = [
+                float(value) for value in rewards
+            ] + [float(transition.reward) for transition in future_transitions]
+            extended_terminal = list(base_terminal) + [
+                bool(
+                    transition.done
+                    or transition.next_player_state is None
+                )
+                for transition in future_transitions
+            ]
+            full_length = length + len(future_transitions)
             rewards_final = np.zeros(length, dtype=np.float32)
             terminal = np.ones(length, dtype=bool)
             valid = np.zeros(length, dtype=bool)
             gamma = self.gamma
             n_steps = self.n_steps
             for index in range(length):
-                if base_terminal[index]:
-                    rewards_final[index] = rewards[index]
+                if extended_terminal[index]:
+                    rewards_final[index] = extended_rewards[index]
                     terminal[index] = True
                     valid[index] = True
                     continue
-                horizon_end = min(length, index + n_steps)
+                horizon_end = min(full_length, index + n_steps)
                 stop = -1
                 for probe in range(index, horizon_end):
-                    if base_terminal[probe]:
+                    if extended_terminal[probe]:
                         stop = probe
                         break
                 if stop >= 0:
                     total = 0.0
                     factor = 1.0
                     for step in range(index, stop + 1):
-                        total += factor * float(rewards[step])
+                        total += factor * extended_rewards[step]
                         factor *= gamma
                     rewards_final[index] = total
                     terminal[index] = True
                     valid[index] = True
-                elif index + n_steps < length:
+                elif index + n_steps < full_length:
                     total = 0.0
                     factor = 1.0
                     for step in range(index, index + n_steps):
-                        total += factor * float(rewards[step])
+                        total += factor * extended_rewards[step]
                         factor *= gamma
                     rewards_final[index] = total
                     terminal[index] = False
@@ -207,6 +250,9 @@ class SequencePreparer:
             "legal_mask": legal_mask,
             "next_observations": next_observations,
             "next_legal_mask": next_legal_mask,
+            "future_observations": future_observations,
+            "future_actions": future_actions,
+            "future_legal_mask": future_legal_mask,
             "history_len": self.nn.history_len,
             "history": self.history,
             "n_steps": self.n_steps,

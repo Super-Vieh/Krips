@@ -269,8 +269,9 @@ class CompiledEngine:
         valid_lengths: T.Tensor | None = None,
         capture_attention: bool = False,
         compute_aux_card: bool = True,
+        share_obs_embedding: bool = True,
     ) -> tuple[T.Tensor, T.Tensor, dict]:
-        share = self.can_share_obs_embedding(forward_nn)
+        share = share_obs_embedding and self.can_share_obs_embedding(forward_nn)
         use_entropy = bool(
             getattr(forward_nn, "use_attention_entropy", False)
         )

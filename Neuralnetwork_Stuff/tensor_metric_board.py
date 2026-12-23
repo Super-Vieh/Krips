@@ -68,6 +68,13 @@ class TensorMetricBoard:
         self.writer.add_scalar('game/loss_rate', loss_rate, round_index)
         self.writer.add_scalar('game/draw_rate', draw_rate, round_index)
 
+    def log_evaluation(self, round_index: int, mean_length: float, mean_reward: float, win_rate: float, loss_rate: float, draw_rate: float) -> None:
+        self.writer.add_scalar('eval/mean_length', mean_length, round_index)
+        self.writer.add_scalar('eval/mean_reward', mean_reward, round_index)
+        self.writer.add_scalar('eval/win_rate', win_rate, round_index)
+        self.writer.add_scalar('eval/loss_rate', loss_rate, round_index)
+        self.writer.add_scalar('eval/draw_rate', draw_rate, round_index)
+
     def log_monitor(self, step: int, metrics: dict) -> None:
         for key, value in metrics.items():
             tag = key if key.startswith("monitor/") else f"monitor/{key}"

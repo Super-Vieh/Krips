@@ -16,7 +16,10 @@ class MonitoringConfig:
     probe_seed: int = 1234
     collection_sample_every: int = 0
     gap_threshold: float = 0.01
+    gap_relative_threshold: float = 0.05
     entropy_collapse_threshold: float = 0.25
+    entropy_flat_threshold: float = 0.95
+    q_last_ratio_warn: float = 5.0
     gap_fraction_warn: float = 0.5
     td_positive_warn: float = 0.75
     context_delta_q_min: float = 1e-5
@@ -57,6 +60,7 @@ def compute_q_metrics(
     q_target: np.ndarray | None = None,
     td_error: np.ndarray | None = None,
     gap_threshold: float = 0.01,
+    gap_relative_threshold: float = 0.05,
 ) -> dict:
     q = np.asarray(q_values, dtype=np.float64)
     if q.ndim == 1:
@@ -96,6 +100,7 @@ def compute_q_metrics(
     )
     q_std = np.nanstd(q_std, axis=1)
     q_min = np.where(legal_valid, q_valid, np.inf).min(axis=1)
+    gap_rel = gap / abs_top1
     metrics = {
         "q_abs_mean": float(np.mean(np.abs(top1))),
         "q_std_mean": float(np.mean(q_std)),
@@ -105,8 +110,11 @@ def compute_q_metrics(
         "q_gap_p10": float(np.percentile(gap, 10)),
         "q_gap_p50": float(np.percentile(gap, 50)),
         "q_gap_p90": float(np.percentile(gap, 90)),
-        "q_gap_rel_mean": float(np.mean(gap / abs_top1)),
+        "q_gap_rel_mean": float(np.mean(gap_rel)),
         "q_gap_lt_threshold_frac": float(np.mean(gap < gap_threshold)),
+        "q_gap_rel_lt_threshold_frac": float(
+            np.mean(gap_rel < gap_relative_threshold)
+        ),
         "q_gap_to_std_mean": float(
             np.mean(gap / (q_std + 1e-8))
         ),
@@ -145,6 +153,7 @@ def compute_q_metrics(
 def compute_attention_metrics(
     layer_stats: list[dict | None],
     collapse_threshold: float = 0.25,
+    flat_threshold: float = 0.95,
 ) -> dict:
     metrics: dict[str, float] = {}
     aggregates: dict[str, list[float]] = {}
@@ -167,10 +176,16 @@ def compute_attention_metrics(
         metrics["attn/agg/collapse_flag"] = float(
             entropy_norm < collapse_threshold
         )
+        metrics["attn/agg/flat_flag"] = float(
+            entropy_norm > flat_threshold
+        )
     last_norm = metrics.get("attn/mean/entropy_norm_last")
     if last_norm is not None:
         metrics["attn/agg/last_collapse_flag"] = float(
             last_norm < collapse_threshold
+        )
+        metrics["attn/agg/last_flat_flag"] = float(
+            last_norm > flat_threshold
         )
     return metrics
 
@@ -250,7 +265,10 @@ class MonitoringSuite:
         else:
             selected = np.asarray(selected_actions, dtype=np.int64)
         metrics = compute_q_metrics(
-            q, mask, gap_threshold=self.config.gap_threshold
+            q,
+            mask,
+            gap_threshold=self.config.gap_threshold,
+            gap_relative_threshold=self.config.gap_relative_threshold,
         )
         metrics["q_epsilon"] = float(epsilon)
         if selected.size:
@@ -340,7 +358,12 @@ class MonitoringSuite:
                     valid_lengths=lengths_t,
                 )
                 next_observations, next_actions = agent.batch_store.next_states(
-                    prepared, observations, actions, max_len, compact
+                    prepared,
+                    observations,
+                    actions,
+                    max_len,
+                    compact,
+                    slots=tensors.slots,
                 )
                 online_next_q = forward_nn(next_observations, next_actions)
                 if tensors.next_legal_mask is not None:
@@ -415,6 +438,7 @@ class MonitoringSuite:
                     q_target=target_flat,
                     td_error=td_values[valid_positions],
                     gap_threshold=self.config.gap_threshold,
+                    gap_relative_threshold=self.config.gap_relative_threshold,
                 )
                 for key, value in q_metrics.items():
                     metrics[f"q/{key}"] = value
@@ -423,9 +447,16 @@ class MonitoringSuite:
                     legal_last,
                     q_target=target_last,
                     gap_threshold=self.config.gap_threshold,
+                    gap_relative_threshold=self.config.gap_relative_threshold,
                 )
                 for key, value in last_metrics.items():
                     metrics[f"q_last/{key}"] = value
+                q_abs_all = q_metrics.get("q_abs_mean")
+                q_last_abs = last_metrics.get("q_abs_mean")
+                if q_abs_all is not None and q_last_abs is not None:
+                    metrics["q_last/abs_ratio_vs_all"] = float(
+                        q_last_abs / (abs(q_abs_all) + 1e-8)
+                    )
                 other_mask = valid_positions.copy()
                 for row in range(batch):
                     if lengths_np[row] > 0:
@@ -436,6 +467,7 @@ class MonitoringSuite:
                         legal_all[other_mask],
                         q_target=target_all_np[other_mask],
                         gap_threshold=self.config.gap_threshold,
+                        gap_relative_threshold=self.config.gap_relative_threshold,
                     )
                     for key, value in other_metrics.items():
                         metrics[f"q_other/{key}"] = value
@@ -444,6 +476,7 @@ class MonitoringSuite:
                         compute_attention_metrics(
                             extras["attention_stats"],
                             self.config.entropy_collapse_threshold,
+                            self.config.entropy_flat_threshold,
                         )
                     )
                     self._pending_histograms = compute_attention_histograms(
@@ -561,9 +594,20 @@ class MonitoringSuite:
         collapse = metrics.get("attn/agg/collapse_flag")
         if collapse is not None and collapse > 0.5:
             events.append("attention_collapse")
-        gap_frac = metrics.get("q/q_gap_lt_threshold_frac")
+        flat = metrics.get("attn/agg/flat_flag")
+        if flat is not None and flat > 0.5:
+            events.append("attention_flat")
+        gap_frac = metrics.get("q/q_gap_rel_lt_threshold_frac")
+        if gap_frac is None:
+            gap_frac = metrics.get("q/q_gap_lt_threshold_frac")
         if gap_frac is not None and gap_frac > self.config.gap_fraction_warn:
             events.append("small_action_gap")
+        q_ratio = metrics.get("q_last/abs_ratio_vs_all")
+        if (
+            q_ratio is not None
+            and q_ratio > self.config.q_last_ratio_warn
+        ):
+            events.append("q_last_divergence")
         td_pos = metrics.get("q/q_td_error_positive_frac")
         if td_pos is not None and td_pos > self.config.td_positive_warn:
             events.append("td_positive_bias")

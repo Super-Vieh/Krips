@@ -329,7 +329,12 @@ class AgentDTQN(Agent):
             and all(bool(np.all(sequence["valid"])) for sequence in sequences)
         )
         next_observations, next_actions = self.batch_store.next_states(
-            sequences, observations, actions, max_len, compact
+            sequences, observations, actions, max_len, compact, slots=slots
+        )
+        future_present = any(
+            sequence.get("future_observations") is not None
+            and len(sequence["future_observations"]) > 0
+            for sequence in sequences
         )
         forward_nn = self.precision.forward_nn
         diagnostics_due = self.collect_aux_metrics or self.collect_loss_metrics
@@ -352,6 +357,7 @@ class AgentDTQN(Agent):
                 or device.type == "cuda"
             )
             and not use_extras
+            and not future_present
         ):
             action_count = self.nn.ffn[-1].out_features
             cache = self.batch_store.fill_target_cache(
@@ -381,6 +387,7 @@ class AgentDTQN(Agent):
                 next_actions,
                 valid_lengths=lengths_t,
                 compute_aux_card=compute_aux_card,
+                share_obs_embedding=not future_present,
             )
         else:
             q_values, online_next_q = self.compiled.forward_pair(
@@ -389,10 +396,14 @@ class AgentDTQN(Agent):
                 model_actions,
                 next_observations,
                 next_actions,
-                compact
-                or all(
-                    sequence["next_observations"] is None for sequence in sequences
-                ),
+                (
+                    compact
+                    or all(
+                        sequence["next_observations"] is None
+                        for sequence in sequences
+                    )
+                )
+                and not future_present,
             )
         q_selected = q_values.gather(-1, actions).squeeze(-1)
         if q_selected.dtype != self.nn.ffn[0].weight.dtype:
@@ -627,8 +638,11 @@ class AgentDTQN(Agent):
         self,
         sequence: list[Transition] | dict,
         cache: bool = True,
+        future: list[Transition] | None = None,
     ) -> dict:
-        return self.sequence_preparer.prepare_sequence(sequence, cache=cache)
+        return self.sequence_preparer.prepare_sequence(
+            sequence, cache=cache, future=future
+        )
 
     def _prepare_sequences(self, batch) -> list[dict]:
         return [self.prepare_sequence(sequence) for sequence in batch]

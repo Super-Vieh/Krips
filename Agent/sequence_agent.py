@@ -5,7 +5,9 @@ import torch as T
 
 @runtime_checkable
 class SequenceAgent(Protocol):
-    def prepare_sequence(self, sequence, cache: bool = True) -> dict:
+    def prepare_sequence(
+        self, sequence, cache: bool = True, future=None
+    ) -> dict:
         ...
 
     def reserve_caches(self, capacity: int, max_len: int) -> None:

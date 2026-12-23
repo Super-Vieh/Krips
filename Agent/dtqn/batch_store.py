@@ -105,16 +105,20 @@ class BatchStore:
             else (self.nn.obs_dim,)
         )
         action_count = self.nn.ffn[-1].out_features
+        shift = self.n_steps
+        old_window_len = (
+            self._dev_obs.size(1) - shift if self._dev_obs is not None else 0
+        )
         if (
             self._dev_obs is None
             or self._dev_obs.size(0) < capacity
-            or self._dev_obs.size(1) < max_len
+            or old_window_len < max_len
         ):
             new_slots = max(64, capacity)
-            new_len = max_len
+            new_window_len = max(max_len, old_window_len)
+            new_len = new_window_len + shift
             if self._dev_obs is not None:
                 new_slots = max(new_slots, self._dev_obs.size(0))
-                new_len = max(new_len, self._dev_obs.size(1))
             new_obs = T.zeros(
                 (new_slots, new_len, *obs_shape), dtype=T.int8, device=device
             )
@@ -122,19 +126,23 @@ class BatchStore:
                 (new_slots, new_len, 1), dtype=T.long, device=device
             )
             new_next_legal = T.zeros(
-                (new_slots, new_len, action_count), dtype=T.bool, device=device
+                (new_slots, new_window_len, action_count),
+                dtype=T.bool,
+                device=device,
             )
             new_aux = T.zeros(
-                (new_slots, new_len, 3), dtype=T.float32, device=device
+                (new_slots, new_window_len, 3), dtype=T.float32, device=device
             )
             new_lengths = T.zeros(new_slots, dtype=T.long, device=device)
             if self._dev_obs is not None:
                 old_slots = self._dev_obs.size(0)
-                old_len = self._dev_obs.size(1)
-                new_obs[:old_slots, :old_len] = self._dev_obs
-                new_actions[:old_slots, :old_len] = self._dev_actions
-                new_next_legal[:old_slots, :old_len] = self._dev_next_legal
-                new_aux[:old_slots, :old_len] = self._dev_aux
+                old_ext_len = self._dev_obs.size(1)
+                new_obs[:old_slots, :old_ext_len] = self._dev_obs
+                new_actions[:old_slots, :old_ext_len] = self._dev_actions
+                new_next_legal[:old_slots, :old_window_len] = (
+                    self._dev_next_legal
+                )
+                new_aux[:old_slots, :old_window_len] = self._dev_aux
                 new_lengths[:old_slots] = self._dev_lengths
             self._dev_obs = new_obs
             self._dev_actions = new_actions
@@ -325,25 +333,21 @@ class BatchStore:
         actions: T.Tensor,
         max_len: int,
         compact: bool,
+        slots: T.Tensor | None = None,
     ) -> tuple[T.Tensor, T.Tensor]:
         if not compact:
             return self._build_next_batch_cached(sequences)
-        if (
-            self._next_obs_buf is None
-            or self._next_obs_buf.shape != observations.shape
-            or self._next_obs_buf.device != observations.device
-        ):
-            self._next_obs_buf = T.zeros_like(observations)
-            self._next_actions_buf = T.zeros_like(actions)
-        next_observations = self._next_obs_buf
-        next_actions = self._next_actions_buf
+        if slots is None:
+            slots = self._slots_to_device(
+                [sequence["_dtqn_slot"] for sequence in sequences]
+            )
         shift = self.n_steps
-        if max_len > shift:
-            next_observations[:, :-shift].copy_(observations[:, shift:])
-            next_actions[:, :-shift].copy_(actions[:, shift:])
-        tail_start = max(0, max_len - shift)
-        next_observations[:, tail_start:].zero_()
-        next_actions[:, tail_start:].zero_()
+        next_observations = self._dev_obs[
+            :, shift : shift + max_len
+        ].index_select(0, slots)
+        next_actions = self._dev_actions[
+            :, shift : shift + max_len
+        ].index_select(0, slots)
         return next_observations, next_actions
 
     def _slots_to_device(self, values) -> T.Tensor:
@@ -394,9 +398,18 @@ class BatchStore:
         device: T.device,
     ) -> T.Tensor:
         count = len(pending)
+        shift = self.n_steps
+        ext_len = stored_len + shift
         aux_slot_count = int(getattr(self.nn, "aux_card_slot_count", 0))
         aux_card_types = int(getattr(self.nn, "aux_card_types", 52))
-        key = (stored_len, obs_shape, action_count, aux_slot_count, aux_card_types)
+        key = (
+            stored_len,
+            shift,
+            obs_shape,
+            action_count,
+            aux_slot_count,
+            aux_card_types,
+        )
         ring = self._pending_ring
         if (
             ring is None
@@ -411,12 +424,12 @@ class BatchStore:
             ring = []
             for _ in range(8):
                 obs_pin = T.empty(
-                    (capacity, stored_len, *obs_shape),
+                    (capacity, ext_len, *obs_shape),
                     dtype=T.int8,
                     pin_memory=True,
                 )
                 actions_pin = T.empty(
-                    (capacity, stored_len, 1),
+                    (capacity, ext_len, 1),
                     dtype=T.long,
                     pin_memory=True,
                 )
@@ -481,10 +494,10 @@ class BatchStore:
             self._pending_stage_key = key
             self._pending_stage_dev = {
                 "obs": T.empty(
-                    (capacity, stored_len, *obs_shape), dtype=T.int8, device=device
+                    (capacity, ext_len, *obs_shape), dtype=T.int8, device=device
                 ),
                 "actions": T.empty(
-                    (capacity, stored_len, 1), dtype=T.long, device=device
+                    (capacity, ext_len, 1), dtype=T.long, device=device
                 ),
                 "legal": T.empty(
                     (capacity, stored_len, action_count),
@@ -534,24 +547,44 @@ class BatchStore:
             aux_unseen_np[:] = 0
         for row, sequence in enumerate(pending):
             length = sequence["length"]
+            obs_np[row, :] = 0
+            actions_np[row, :] = 0
             obs_np[row, :length] = sequence["observations"]
-            if length < stored_len:
-                obs_np[row, length:] = 0
             actions_np[row, :length, 0] = sequence["actions"]
-            if length < stored_len:
-                actions_np[row, length:, 0] = 0
+            future_obs = sequence.get("future_observations")
+            if future_obs is not None and len(future_obs):
+                future_count = min(
+                    len(future_obs), shift, ext_len - length
+                )
+                if future_count > 0:
+                    obs_np[row, length : length + future_count] = future_obs[
+                        :future_count
+                    ]
+                    future_actions = sequence.get("future_actions")
+                    if future_actions is not None:
+                        actions_np[
+                            row, length : length + future_count, 0
+                        ] = future_actions[:future_count]
             legal_row = legal_np[row]
             legal_row[:] = False
-            shift = self.n_steps
             if sequence["next_legal_mask"] is not None:
                 legal_row[:length] = sequence["next_legal_mask"]
-            elif length > shift:
-                legal_row[: length - shift] = sequence["legal_mask"][shift:]
+            else:
+                if length > shift:
+                    legal_row[: length - shift] = sequence["legal_mask"][
+                        shift:
+                    ]
+                future_legal = sequence.get("future_legal_mask")
+                if future_legal is not None and len(future_legal):
+                    tail_start = max(0, length - shift)
+                    for position in range(tail_start, length):
+                        future_index = position + shift - length
+                        if future_index < len(future_legal):
+                            legal_row[position] = future_legal[future_index]
             aux_np[row, :length, 0] = sequence["rewards"]
             aux_np[row, :length, 1] = ~sequence["terminal"]
             aux_np[row, :length, 2] = sequence["valid"]
-            if length < stored_len:
-                aux_np[row, length:] = 0.0
+            aux_np[row, length:] = 0.0
             lengths_np[row] = length
             slots_np[row] = sequence["_dtqn_slot"]
             if aux_slot_count > 0:
@@ -633,35 +666,47 @@ class BatchStore:
             if sequence.get("_dtqn_dev_owner") is not self._cache_owner:
                 pending.append(sequence)
         required_slots = self._slot_counter
+        shift = self.n_steps
+        old_window_len = (
+            self._dev_obs.size(1) - shift if self._dev_obs is not None else 0
+        )
         if (
             self._dev_obs is None
             or self._dev_obs.size(0) < required_slots
-            or self._dev_obs.size(1) < max_len
+            or old_window_len < max_len
         ):
             new_slots = max(64, required_slots)
-            new_len = max_len
+            new_window_len = max(max_len, old_window_len)
+            new_len = new_window_len + shift
             if self._dev_obs is not None:
                 old_slots = self._dev_obs.size(0)
                 new_slots = max(
                     new_slots, old_slots + max(1024, old_slots // 4)
                 )
-                new_len = max(new_len, self._dev_obs.size(1))
             new_obs = T.zeros(
                 (new_slots, new_len, *obs_shape), dtype=T.int8, device=device
             )
             new_actions = T.zeros((new_slots, new_len, 1), dtype=T.long, device=device)
             new_next_legal = T.zeros(
-                (new_slots, new_len, action_count), dtype=T.bool, device=device
+                (new_slots, new_window_len, action_count),
+                dtype=T.bool,
+                device=device,
             )
-            new_aux = T.zeros((new_slots, new_len, 3), dtype=T.float32, device=device)
+            new_aux = T.zeros(
+                (new_slots, new_window_len, 3),
+                dtype=T.float32,
+                device=device,
+            )
             new_lengths = T.zeros(new_slots, dtype=T.long, device=device)
             if self._dev_obs is not None:
                 old_slots = self._dev_obs.size(0)
-                old_len = self._dev_obs.size(1)
-                new_obs[:old_slots, :old_len] = self._dev_obs
-                new_actions[:old_slots, :old_len] = self._dev_actions
-                new_next_legal[:old_slots, :old_len] = self._dev_next_legal
-                new_aux[:old_slots, :old_len] = self._dev_aux
+                old_ext_len = self._dev_obs.size(1)
+                new_obs[:old_slots, :old_ext_len] = self._dev_obs
+                new_actions[:old_slots, :old_ext_len] = self._dev_actions
+                new_next_legal[:old_slots, :old_window_len] = (
+                    self._dev_next_legal
+                )
+                new_aux[:old_slots, :old_window_len] = self._dev_aux
                 new_lengths[:old_slots] = self._dev_lengths
             self._dev_obs = new_obs
             self._dev_actions = new_actions
@@ -669,7 +714,7 @@ class BatchStore:
             self._dev_aux = new_aux
             self._dev_lengths = new_lengths
         self._resize_aux_cache(
-            self._dev_obs.size(0), self._dev_obs.size(1), device
+            self._dev_obs.size(0), self._dev_obs.size(1) - shift, device
         )
         if pending:
             if device.type in ("xpu", "cuda"):
@@ -677,16 +722,17 @@ class BatchStore:
                     pending,
                     obs_shape,
                     action_count,
-                    self._dev_obs.size(1),
+                    self._dev_obs.size(1) - shift,
                     device,
                 )
             else:
                 count = len(pending)
-                stored_len = self._dev_obs.size(1)
+                stored_len = self._dev_obs.size(1) - shift
+                ext_len = self._dev_obs.size(1)
                 obs_np = np.zeros(
-                    (count, stored_len, *obs_shape), dtype=np.int8
+                    (count, ext_len, *obs_shape), dtype=np.int8
                 )
-                actions_np = np.zeros((count, stored_len, 1), dtype=np.int64)
+                actions_np = np.zeros((count, ext_len, 1), dtype=np.int64)
                 next_legal_np = np.zeros(
                     (count, stored_len, action_count), dtype=bool
                 )
@@ -707,17 +753,42 @@ class BatchStore:
                 )
                 for row, sequence in enumerate(pending):
                     length = sequence["length"]
+                    obs_np[row, :] = 0
+                    actions_np[row, :] = 0
                     obs_np[row, :length] = sequence["observations"]
                     actions_np[row, :length, 0] = sequence["actions"]
-                    shift = self.n_steps
+                    future_obs = sequence.get("future_observations")
+                    if future_obs is not None and len(future_obs):
+                        future_count = min(
+                            len(future_obs), shift, ext_len - length
+                        )
+                        if future_count > 0:
+                            obs_np[
+                                row, length : length + future_count
+                            ] = future_obs[:future_count]
+                            future_actions = sequence.get("future_actions")
+                            if future_actions is not None:
+                                actions_np[
+                                    row, length : length + future_count, 0
+                                ] = future_actions[:future_count]
+                    legal_row = next_legal_np[row]
+                    legal_row[:] = False
                     if sequence["next_legal_mask"] is not None:
-                        next_legal_np[row, :length] = sequence[
-                            "next_legal_mask"
-                        ]
-                    elif length > shift:
-                        next_legal_np[row, : length - shift] = sequence[
-                            "legal_mask"
-                        ][shift:]
+                        legal_row[:length] = sequence["next_legal_mask"]
+                    else:
+                        if length > shift:
+                            legal_row[: length - shift] = sequence[
+                                "legal_mask"
+                            ][shift:]
+                        future_legal = sequence.get("future_legal_mask")
+                        if future_legal is not None and len(future_legal):
+                            tail_start = max(0, length - shift)
+                            for position in range(tail_start, length):
+                                future_index = position + shift - length
+                                if future_index < len(future_legal):
+                                    legal_row[position] = future_legal[
+                                        future_index
+                                    ]
                     aux_np[row, :length, 0] = sequence["rewards"]
                     aux_np[row, :length, 1] = ~sequence["terminal"]
                     aux_np[row, :length, 2] = sequence["valid"]
@@ -838,18 +909,13 @@ class BatchStore:
                         dtype=np.int64,
                     )
                 )
-                gathered_obs = self._dev_obs.index_select(
-                    0, missing_slots
-                )[:, :max_missing_len]
-                gathered_actions = self._dev_actions.index_select(
-                    0, missing_slots
-                )[:, :max_missing_len]
-                missing_obs = T.zeros_like(gathered_obs)
-                missing_actions = T.zeros_like(gathered_actions)
                 shift = self.n_steps
-                if max_missing_len > shift:
-                    missing_obs[:, :-shift] = gathered_obs[:, shift:]
-                    missing_actions[:, :-shift] = gathered_actions[:, shift:]
+                missing_obs = self._dev_obs.index_select(
+                    0, missing_slots
+                )[:, shift : shift + max_missing_len]
+                missing_actions = self._dev_actions.index_select(
+                    0, missing_slots
+                )[:, shift : shift + max_missing_len]
             else:
                 missing_obs, missing_actions = self._build_next_batch_cached(
                     missing
@@ -1036,6 +1102,20 @@ class BatchStore:
                 next_actions_np[row, : length - shift, 0] = sequence["actions"][shift:]
             elif sequence["next_observations"] is not None and length > 1:
                 next_actions_np[row, : length - 1, 0] = sequence["actions"][1:]
+            future_obs = sequence.get("future_observations")
+            if future_obs is not None and len(future_obs):
+                future_actions = sequence.get("future_actions")
+                tail_start = max(0, length - shift)
+                for position in range(tail_start, length):
+                    future_index = position + shift - length
+                    if future_index < len(future_obs):
+                        next_observations_np[row, position] = future_obs[
+                            future_index
+                        ]
+                        if future_actions is not None:
+                            next_actions_np[
+                                row, position, 0
+                            ] = future_actions[future_index]
         next_observations = T.as_tensor(
             next_observations_np, dtype=obs_dtype, device=device
         )
@@ -1055,8 +1135,20 @@ class BatchStore:
             length = sequence["length"]
             if sequence["next_legal_mask"] is not None:
                 mask_np[row, :length] = sequence["next_legal_mask"]
-            elif length > shift:
-                mask_np[row, : length - shift] = sequence["legal_mask"][shift:]
+            else:
+                if length > shift:
+                    mask_np[row, : length - shift] = sequence["legal_mask"][
+                        shift:
+                    ]
+                future_legal = sequence.get("future_legal_mask")
+                if future_legal is not None and len(future_legal):
+                    tail_start = max(0, length - shift)
+                    for position in range(tail_start, length):
+                        future_index = position + shift - length
+                        if future_index < len(future_legal):
+                            mask_np[row, position] = future_legal[
+                                future_index
+                            ]
         return T.as_tensor(mask_np, device=device)
 
     def _build_batch(

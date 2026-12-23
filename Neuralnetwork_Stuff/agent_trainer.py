@@ -738,17 +738,25 @@ class AgentTrainer:
         raw_sequence: list[Transition],
         history_len: int,
         stride: int,
-    ) -> list[list[Transition]]:
+        future_steps: int = 0,
+    ):
         if len(raw_sequence) <= history_len:
+            if future_steps > 0:
+                return [(raw_sequence, [])]
             return [raw_sequence]
         stride = max(1, stride)
         ends = list(range(history_len - 1, len(raw_sequence) - 1, stride))
         if not ends or ends[-1] != len(raw_sequence) - 1:
             ends.append(len(raw_sequence) - 1)
-        windows: list[list[Transition]] = []
+        windows: list = []
         for end in ends:
             start = max(0, end - history_len + 1)
-            windows.append(raw_sequence[start : end + 1])
+            window = raw_sequence[start : end + 1]
+            if future_steps > 0:
+                future = raw_sequence[end + 1 : end + 1 + future_steps]
+                windows.append((window, future))
+            else:
+                windows.append(window)
         return windows
 
     def _dtqn_sequences(
@@ -785,11 +793,16 @@ class AgentTrainer:
                     sequences = []
                 else:
                     windows = self._split_dtqn_windows(
-                        raw_sequence, history_len, stride
+                        raw_sequence,
+                        history_len,
+                        stride,
+                        future_steps=agent.n_steps,
                     )
                     sequences = []
-                    for window in windows:
-                        prepared = agent.prepare_sequence(window, cache=False)
+                    for window, future in windows:
+                        prepared = agent.prepare_sequence(
+                            window, cache=False, future=future
+                        )
                         if prepared["valid"].any():
                             sequences.append(prepared)
                 episode._dtqn_sequence_cache = (cache_key, sequences)
@@ -797,6 +810,74 @@ class AgentTrainer:
                 sequence["episode_id"] = episode.episode_id
             transitions.extend(sequences)
         return transitions
+
+    def evaluate_greedy(
+        self,
+        configs: dict,
+        agent: Agent,
+        round_index: int,
+    ) -> None:
+        batch_size = int(configs["collection_batch_size"])
+        eval_buffer = HistoryBuffer(max_episodes=batch_size)
+        original_buffer = self.history_buffer
+        original_service = self.episode_service
+        eval_config = dict(
+            configs,
+            epsilon=0.0,
+            seed=int(configs.get("eval_seed", 424242)),
+        )
+        self.history_buffer = eval_buffer
+        self.episode_service = EpisodeService(eval_buffer)
+        self._collection_reference_agent = agent
+        try:
+            self.run_agent_batched(eval_config)
+        finally:
+            self.history_buffer = original_buffer
+            self.episode_service = original_service
+            self._collection_reference_agent = None
+        for candidate in (
+            agent,
+            getattr(self, "_vectorized_selection_agent", None),
+        ):
+            if candidate is not None and hasattr(
+                candidate, "pop_monitoring_metrics"
+            ):
+                candidate.pop_monitoring_metrics()
+        episodes = eval_buffer.history
+        if not episodes:
+            return
+        mean_length = sum(
+            1
+            for episode in episodes
+            for state in episode.state_history
+            if state.player_number == 1
+        ) / len(episodes)
+        mean_reward = sum(
+            sum(
+                state.reward
+                for state in episode.state_history
+                if state.player_number == 1
+            )
+            for episode in episodes
+        ) / len(episodes)
+        outcomes = [episode.terminal_outcomes.get(1) for episode in episodes]
+        wins = sum(1 for outcome in outcomes if outcome == "win")
+        losses = sum(1 for outcome in outcomes if outcome == "loss")
+        draws = sum(1 for outcome in outcomes if outcome == "draw")
+        self.tensorboard.log_evaluation(
+            round_index,
+            mean_length,
+            mean_reward,
+            wins / len(episodes),
+            losses / len(episodes),
+            draws / len(episodes),
+        )
+        print(
+            f"Greedy-Eval Runde {round_index + 1}: "
+            f"Win {wins / len(episodes):.3f}, "
+            f"Draw {draws / len(episodes):.3f}, "
+            f"Loss {losses / len(episodes):.3f}"
+        )
 
     def train_semi_online(self, configs: dict = CONFIG) -> None:
         training_agent: Agent = self._create_agent(configs, training=True)
@@ -873,6 +954,9 @@ class AgentTrainer:
                     collection_end - collection_start,
                     training_end - training_start,
                 )
+            eval_every = int(configs.get("eval_every", 0))
+            if eval_every > 0 and (round_index + 1) % eval_every == 0:
+                self.evaluate_greedy(configs, training_agent, round_index)
             epsilon = max(
                 configs["epsilon_min"], epsilon * configs["epsilon_decay"]
             )
