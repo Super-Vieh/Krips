@@ -15,3 +15,4 @@ class State(NamedTuple):
     off_turn: bool
     move_number: int
     aux_card_belief: tuple | None = None
+    teacher_action: int | None = None

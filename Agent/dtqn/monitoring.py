@@ -407,6 +407,15 @@ class MonitoringSuite:
                     q_values.dtype,
                     gamma_n,
                 )
+                apply_td_lambda = getattr(agent, "apply_td_lambda", None)
+                if callable(apply_td_lambda):
+                    target_values = apply_td_lambda(
+                        q_values,
+                        target_current,
+                        target_values,
+                        tensors,
+                        lengths_t,
+                    )
                 q_selected = q_values.gather(-1, actions).squeeze(-1)
                 row_index = T.arange(batch, device=device)
                 last_index = (lengths_t - 1).clamp_min(0)

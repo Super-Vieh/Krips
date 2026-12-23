@@ -34,10 +34,12 @@ class AgentDTQN(Agent):
         gradient_clip_norm: float | None = 1.0,
         target_update_frequency: int = 10_000,
         n_steps: int = 1,
+        td_lambda: float = 0.0,
         loss: str = "mse",
         loss_spec: LossSpec | None = None,
         action_selector: ActionSelector | None = None,
         aux_loss_weight: float = 0.0,
+        bc_anchor_weight: float = 0.0,
         aux_known_loss_weight: float = 1.0,
         aux_task_interval: int = 1,
         monitor=None,
@@ -54,13 +56,19 @@ class AgentDTQN(Agent):
             raise ValueError("target_update_frequency must be at least 1")
         if n_steps < 1:
             raise ValueError("n_steps must be at least 1")
+        if not 0.0 <= float(td_lambda) <= 1.0:
+            raise ValueError("td_lambda must be between 0 and 1")
+        if float(bc_anchor_weight) < 0.0:
+            raise ValueError("bc_anchor_weight must be non-negative")
         self.nn: DTQN = nn
         self.target_nn: DTQN | None = target_nn
         self.gamma: float = gamma
         self.history: int = history
         self.n_steps: int = n_steps
+        self.td_lambda: float = float(td_lambda)
         self.loss_name: str = loss
         self.aux_loss_weight: float = float(aux_loss_weight)
+        self.bc_anchor_weight: float = float(bc_anchor_weight)
         self.aux_known_loss_weight: float = float(aux_known_loss_weight)
         self.aux_task_interval: int = max(1, int(aux_task_interval))
         self.last_aux_metrics: dict[str, float] = {}
@@ -358,6 +366,8 @@ class AgentDTQN(Agent):
             )
             and not use_extras
             and not future_present
+            and self.td_lambda <= 0.0
+            and self.bc_anchor_weight <= 0.0
         ):
             action_count = self.nn.ffn[-1].out_features
             cache = self.batch_store.fill_target_cache(
@@ -442,6 +452,21 @@ class AgentDTQN(Agent):
         target_values, valid_mask = self.loss_spec.compute_targets(
             next_q, next_legal_mask, aux, q_selected.dtype, gamma_n
         )
+        if self.td_lambda > 0.0:
+            target_net = (
+                self.target_nn
+                if self.target_nn is not None
+                else forward_nn
+            )
+            with T.no_grad():
+                target_current = target_net(observations, model_actions)
+            target_values = self.apply_td_lambda(
+                q_values,
+                target_current,
+                target_values,
+                tensors,
+                lengths_t,
+            )
         loss_values = self.loss_spec.per_element_loss(q_selected, target_values)
         loss = self.loss_spec.aggregate_loss(
             loss_values, valid_mask, counts, full_mask, max_len
@@ -487,11 +512,101 @@ class AgentDTQN(Agent):
                         )
                         self.last_aux_metrics = recorded
                     loss = loss + weighted_aux
+        if (
+            self.bc_anchor_weight > 0.0
+            and tensors.legal_mask is not None
+            and tensors.step_aux is not None
+            and tensors.step_aux.size(-1) >= 3
+        ):
+            teacher_values = tensors.step_aux[..., 2]
+            teacher_labels = teacher_values.long().clamp(
+                0, action_count - 1
+            )
+            position_mask = (
+                T.arange(max_len, device=device).unsqueeze(0)
+                < lengths_t.unsqueeze(1)
+            )
+            legal_mask = tensors.legal_mask
+            label_legal = legal_mask.gather(
+                -1, teacher_labels.unsqueeze(-1)
+            ).squeeze(-1)
+            teacher_valid = (
+                (teacher_values >= 0.0) & position_mask & label_legal
+            )
+            if bool(teacher_valid.any()):
+                masked_logits = q_values.float().masked_fill(
+                    ~legal_mask, -1e9
+                )
+                log_probs = T.log_softmax(masked_logits, dim=-1)
+                nll = -log_probs.gather(
+                    -1, teacher_labels.unsqueeze(-1)
+                ).squeeze(-1)
+                weights = teacher_valid.float()
+                bc_loss = (nll * weights).sum() / weights.sum().clamp_min(
+                    1.0
+                )
+                weighted_bc = self.bc_anchor_weight * bc_loss
+                components["bc_loss"] = bc_loss.detach()
+                components["bc_weighted_loss"] = weighted_bc.detach()
+                loss = loss + weighted_bc
         if self.collect_loss_metrics:
             self.last_loss_metrics = {
                 key: float(value) for key, value in components.items()
             }
         return loss
+
+    def apply_td_lambda(
+        self,
+        q_values: T.Tensor,
+        target_current: T.Tensor,
+        base_targets: T.Tensor,
+        tensors,
+        lengths_t: T.Tensor,
+    ) -> T.Tensor:
+        if (
+            self.td_lambda <= 0.0
+            or tensors.legal_mask is None
+            or tensors.step_aux is None
+        ):
+            return base_targets
+        with T.no_grad():
+            legal_mask = tensors.legal_mask
+            step_aux = tensors.step_aux
+            online = q_values.detach().float()
+            masked_online = online.masked_fill(
+                ~legal_mask, float("-inf")
+            )
+            greedy = masked_online.argmax(dim=-1, keepdim=True)
+            bootstrap = (
+                target_current.detach()
+                .float()
+                .gather(-1, greedy)
+                .squeeze(-1)
+            )
+            rewards = step_aux[..., 0].float()
+            step_terminal = step_aux[..., 1] > 0.5
+            values = base_targets.detach().float().clone()
+            max_len = values.size(1)
+            gamma = float(self.gamma)
+            lam = float(self.td_lambda)
+            for position in range(max_len - 2, -1, -1):
+                active = (
+                    (position < (lengths_t - 1))
+                    & (~step_terminal[:, position])
+                )
+                next_terminal = step_terminal[:, position + 1]
+                g_next = values[:, position + 1]
+                mixed = T.where(
+                    next_terminal,
+                    g_next,
+                    (1.0 - lam) * bootstrap[:, position + 1]
+                    + lam * g_next,
+                )
+                candidate = rewards[:, position] + gamma * mixed
+                values[:, position] = T.where(
+                    active, candidate, values[:, position]
+                )
+        return values.to(dtype=base_targets.dtype)
 
     def _per_element_loss(
         self,

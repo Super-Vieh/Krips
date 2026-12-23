@@ -16,6 +16,8 @@ class BatchTensors:
     compact: bool = True
     aux_card_slots: T.Tensor | None = None
     aux_card_unseen: T.Tensor | None = None
+    legal_mask: T.Tensor | None = None
+    step_aux: T.Tensor | None = None
 
 
 class BatchStore:
@@ -35,6 +37,8 @@ class BatchStore:
         self._dev_lengths: T.Tensor | None = None
         self._dev_aux_slots: T.Tensor | None = None
         self._dev_aux_unseen: T.Tensor | None = None
+        self._dev_legal: T.Tensor | None = None
+        self._dev_step_aux: T.Tensor | None = None
         self._next_obs_buf: T.Tensor | None = None
         self._next_actions_buf: T.Tensor | None = None
         self._slots_ring: list[dict] | None = None
@@ -133,21 +137,38 @@ class BatchStore:
             new_aux = T.zeros(
                 (new_slots, new_window_len, 3), dtype=T.float32, device=device
             )
+            new_legal = T.zeros(
+                (new_slots, new_window_len, action_count),
+                dtype=T.bool,
+                device=device,
+            )
+            new_step_aux = T.zeros(
+                (new_slots, new_window_len, 3),
+                dtype=T.float32,
+                device=device,
+            )
             new_lengths = T.zeros(new_slots, dtype=T.long, device=device)
             if self._dev_obs is not None:
                 old_slots = self._dev_obs.size(0)
                 old_ext_len = self._dev_obs.size(1)
+                old_step_channels = self._dev_step_aux.size(2)
                 new_obs[:old_slots, :old_ext_len] = self._dev_obs
                 new_actions[:old_slots, :old_ext_len] = self._dev_actions
                 new_next_legal[:old_slots, :old_window_len] = (
                     self._dev_next_legal
                 )
                 new_aux[:old_slots, :old_window_len] = self._dev_aux
+                new_legal[:old_slots, :old_window_len] = self._dev_legal
+                new_step_aux[
+                    :old_slots, :old_window_len, :old_step_channels
+                ] = self._dev_step_aux
                 new_lengths[:old_slots] = self._dev_lengths
             self._dev_obs = new_obs
             self._dev_actions = new_actions
             self._dev_next_legal = new_next_legal
             self._dev_aux = new_aux
+            self._dev_legal = new_legal
+            self._dev_step_aux = new_step_aux
             self._dev_lengths = new_lengths
         if (
             self._target_cache is None
@@ -204,6 +225,8 @@ class BatchStore:
         self._dev_lengths = None
         self._dev_aux_slots = None
         self._dev_aux_unseen = None
+        self._dev_legal = None
+        self._dev_step_aux = None
         self._next_obs_buf = None
         self._next_actions_buf = None
         self._pending_ring = None
@@ -273,14 +296,37 @@ class BatchStore:
                 compact=True,
                 aux_card_slots=card_slots,
                 aux_card_unseen=card_unseen,
+                legal_mask=self._dev_legal[:, :max_len].index_select(0, slots),
+                step_aux=self._dev_step_aux[:, :max_len].index_select(0, slots),
             )
         device = next(self.nn.parameters()).device
         observations, actions, lengths = self._build_batch_cached(sequences)
         max_len = observations.size(1)
+        action_count = self.nn.ffn[-1].out_features
         lengths_t = T.as_tensor(lengths, dtype=T.long, device=device)
         card_slots, card_unseen = self._build_aux_card_tensors(
             sequences, max_len, device
         )
+        legal_np = np.zeros(
+            (len(sequences), max_len, action_count), dtype=bool
+        )
+        step_aux_np = np.full(
+            (len(sequences), max_len, 3), -1.0, dtype=np.float32
+        )
+        for row, sequence in enumerate(sequences):
+            length = sequence["length"]
+            legal_np[row, :length] = sequence["legal_mask"]
+            step_rewards = sequence.get("step_rewards")
+            if step_rewards is None:
+                step_rewards = sequence["rewards"]
+            step_terminal = sequence.get("step_terminal")
+            if step_terminal is None:
+                step_terminal = sequence["terminal"]
+            step_aux_np[row, :length, 0] = step_rewards
+            step_aux_np[row, :length, 1] = step_terminal
+            teacher_actions = sequence.get("teacher_actions")
+            if teacher_actions is not None:
+                step_aux_np[row, :length, 2] = teacher_actions
         return BatchTensors(
             observations=observations,
             actions=actions,
@@ -289,6 +335,8 @@ class BatchStore:
             compact=False,
             aux_card_slots=card_slots,
             aux_card_unseen=card_unseen,
+            legal_mask=T.as_tensor(legal_np, dtype=T.bool, device=device),
+            step_aux=T.as_tensor(step_aux_np, dtype=T.float32, device=device),
         )
 
     def _build_aux_card_tensors(self, sequences, max_len, device):
@@ -443,6 +491,16 @@ class BatchStore:
                     dtype=T.float32,
                     pin_memory=True,
                 )
+                legal_cur_pin = T.empty(
+                    (capacity, stored_len, action_count),
+                    dtype=T.bool,
+                    pin_memory=True,
+                )
+                step_aux_pin = T.empty(
+                    (capacity, stored_len, 3),
+                    dtype=T.float32,
+                    pin_memory=True,
+                )
                 lengths_pin = T.empty(capacity, dtype=T.long, pin_memory=True)
                 aux_slots_pin = (
                     T.empty(
@@ -472,6 +530,10 @@ class BatchStore:
                         "legal_pin_np": legal_pin.numpy(),
                         "aux_pin": aux_pin,
                         "aux_pin_np": aux_pin.numpy(),
+                        "legal_cur_pin": legal_cur_pin,
+                        "legal_cur_pin_np": legal_cur_pin.numpy(),
+                        "step_aux_pin": step_aux_pin,
+                        "step_aux_pin_np": step_aux_pin.numpy(),
                         "lengths_pin": lengths_pin,
                         "lengths_pin_np": lengths_pin.numpy(),
                         "aux_slots_pin": aux_slots_pin,
@@ -507,6 +569,16 @@ class BatchStore:
                 "aux": T.empty(
                     (capacity, stored_len, 3), dtype=T.float32, device=device
                 ),
+                "legal_cur": T.empty(
+                    (capacity, stored_len, action_count),
+                    dtype=T.bool,
+                    device=device,
+                ),
+                "step_aux": T.empty(
+                    (capacity, stored_len, 3),
+                    dtype=T.float32,
+                    device=device,
+                ),
                 "lengths": T.empty(capacity, dtype=T.long, device=device),
                 "aux_slots": (
                     T.empty(
@@ -536,6 +608,8 @@ class BatchStore:
         actions_np = slot["actions_pin_np"][:count]
         legal_np = slot["legal_pin_np"][:count]
         aux_np = slot["aux_pin_np"][:count]
+        legal_cur_np = slot["legal_cur_pin_np"][:count]
+        step_aux_np = slot["step_aux_pin_np"][:count]
         lengths_np = slot["lengths_pin_np"][:count]
         slots_np = np.zeros(count, dtype=np.int64)
         aux_slots_np = None
@@ -585,6 +659,22 @@ class BatchStore:
             aux_np[row, :length, 1] = ~sequence["terminal"]
             aux_np[row, :length, 2] = sequence["valid"]
             aux_np[row, length:] = 0.0
+            current_legal = legal_cur_np[row]
+            current_legal[:] = False
+            current_legal[:length] = sequence["legal_mask"]
+            step_aux_np[row, :] = 0.0
+            step_aux_np[row, :, 2] = -1.0
+            step_rewards = sequence.get("step_rewards")
+            if step_rewards is None:
+                step_rewards = sequence["rewards"]
+            step_terminal = sequence.get("step_terminal")
+            if step_terminal is None:
+                step_terminal = sequence["terminal"]
+            step_aux_np[row, :length, 0] = step_rewards
+            step_aux_np[row, :length, 1] = step_terminal
+            teacher_actions = sequence.get("teacher_actions")
+            if teacher_actions is not None:
+                step_aux_np[row, :length, 2] = teacher_actions
             lengths_np[row] = length
             slots_np[row] = sequence["_dtqn_slot"]
             if aux_slot_count > 0:
@@ -607,6 +697,12 @@ class BatchStore:
         )
         dev["legal"][:count].copy_(slot["legal_pin"][:count], non_blocking=True)
         dev["aux"][:count].copy_(slot["aux_pin"][:count], non_blocking=True)
+        dev["legal_cur"][:count].copy_(
+            slot["legal_cur_pin"][:count], non_blocking=True
+        )
+        dev["step_aux"][:count].copy_(
+            slot["step_aux_pin"][:count], non_blocking=True
+        )
         dev["lengths"][:count].copy_(
             slot["lengths_pin"][:count], non_blocking=True
         )
@@ -629,6 +725,12 @@ class BatchStore:
             0, pending_slots, dev["legal"][:count]
         )
         self._dev_aux.index_copy_(0, pending_slots, dev["aux"][:count])
+        self._dev_legal.index_copy_(
+            0, pending_slots, dev["legal_cur"][:count]
+        )
+        self._dev_step_aux.index_copy_(
+            0, pending_slots, dev["step_aux"][:count]
+        )
         self._dev_lengths.index_copy_(
             0, pending_slots, dev["lengths"][:count]
         )
@@ -697,21 +799,38 @@ class BatchStore:
                 dtype=T.float32,
                 device=device,
             )
+            new_legal = T.zeros(
+                (new_slots, new_window_len, action_count),
+                dtype=T.bool,
+                device=device,
+            )
+            new_step_aux = T.zeros(
+                (new_slots, new_window_len, 3),
+                dtype=T.float32,
+                device=device,
+            )
             new_lengths = T.zeros(new_slots, dtype=T.long, device=device)
             if self._dev_obs is not None:
                 old_slots = self._dev_obs.size(0)
                 old_ext_len = self._dev_obs.size(1)
+                old_step_channels = self._dev_step_aux.size(2)
                 new_obs[:old_slots, :old_ext_len] = self._dev_obs
                 new_actions[:old_slots, :old_ext_len] = self._dev_actions
                 new_next_legal[:old_slots, :old_window_len] = (
                     self._dev_next_legal
                 )
                 new_aux[:old_slots, :old_window_len] = self._dev_aux
+                new_legal[:old_slots, :old_window_len] = self._dev_legal
+                new_step_aux[
+                    :old_slots, :old_window_len, :old_step_channels
+                ] = self._dev_step_aux
                 new_lengths[:old_slots] = self._dev_lengths
             self._dev_obs = new_obs
             self._dev_actions = new_actions
             self._dev_next_legal = new_next_legal
             self._dev_aux = new_aux
+            self._dev_legal = new_legal
+            self._dev_step_aux = new_step_aux
             self._dev_lengths = new_lengths
         self._resize_aux_cache(
             self._dev_obs.size(0), self._dev_obs.size(1) - shift, device
@@ -737,6 +856,12 @@ class BatchStore:
                     (count, stored_len, action_count), dtype=bool
                 )
                 aux_np = np.zeros((count, stored_len, 3), dtype=np.float32)
+                legal_cur_np = np.zeros(
+                    (count, stored_len, action_count), dtype=bool
+                )
+                step_aux_np = np.full(
+                    (count, stored_len, 3), -1.0, dtype=np.float32
+                )
                 lengths_np = np.zeros(count, dtype=np.int64)
                 slots_np = np.zeros(count, dtype=np.int64)
                 aux_slot_count = int(getattr(self.nn, "aux_card_slot_count", 0))
@@ -792,6 +917,18 @@ class BatchStore:
                     aux_np[row, :length, 0] = sequence["rewards"]
                     aux_np[row, :length, 1] = ~sequence["terminal"]
                     aux_np[row, :length, 2] = sequence["valid"]
+                    legal_cur_np[row, :length] = sequence["legal_mask"]
+                    step_rewards = sequence.get("step_rewards")
+                    if step_rewards is None:
+                        step_rewards = sequence["rewards"]
+                    step_terminal = sequence.get("step_terminal")
+                    if step_terminal is None:
+                        step_terminal = sequence["terminal"]
+                    step_aux_np[row, :length, 0] = step_rewards
+                    step_aux_np[row, :length, 1] = step_terminal
+                    teacher_actions = sequence.get("teacher_actions")
+                    if teacher_actions is not None:
+                        step_aux_np[row, :length, 2] = teacher_actions
                     lengths_np[row] = length
                     slots_np[row] = sequence["_dtqn_slot"]
                     if aux_slot_count > 0:
@@ -829,6 +966,16 @@ class BatchStore:
                     0,
                     pending_slots,
                     T.as_tensor(aux_np, dtype=T.float32, device=device),
+                )
+                self._dev_legal.index_copy_(
+                    0,
+                    pending_slots,
+                    T.as_tensor(legal_cur_np, dtype=T.bool, device=device),
+                )
+                self._dev_step_aux.index_copy_(
+                    0,
+                    pending_slots,
+                    T.as_tensor(step_aux_np, dtype=T.float32, device=device),
                 )
                 self._dev_lengths.index_copy_(
                     0,

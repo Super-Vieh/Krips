@@ -13,6 +13,7 @@ from Agent import Agent, AgentDQN, AgentDoubleDQN, AgentDTQN, SequenceAgent
 from Agent.dtqn import build_card_belief, update_known_cards
 from Network import DTQN, QNetwork, resolve_device
 from Neuralnetwork_Stuff import CONFIG, TensorMetricBoard
+from Neuralnetwork_Stuff.rule_bot_data import bot_action, make_bot
 from Gymnasium import KripsEnv,RandomBot
 from Gymnasium.vectorized_krips import VectorizedKripsEnv
 
@@ -455,6 +456,18 @@ class AgentTrainer:
 
     def run_agent_batched(self, configs: dict = CONFIG):
         batch_size: int = configs["collection_batch_size"]
+        opponent = str(configs.get("opponent", "random")).strip().lower()
+        if opponent not in ("random", "rule_based"):
+            raise ValueError(
+                f"Unknown opponent {opponent!r}; expected 'random' or 'rule_based'"
+            )
+        bc_anchor_weight = float(
+            configs.get(
+                "bc_anchor_weight",
+                configs.get("dtqn", {}).get("bc_anchor_weight", 0.0),
+            )
+        )
+        needs_teacher = bc_anchor_weight > 0.0
         vectorized_setting = configs.get("vectorized_collection", False)
         if (
             isinstance(vectorized_setting, str)
@@ -462,9 +475,15 @@ class AgentTrainer:
         ):
             vectorized_requested = (
                 resolve_device(configs.get("device", "auto")).type == "cuda"
+                and opponent == "random"
+                and not needs_teacher
             )
         else:
-            vectorized_requested = bool(vectorized_setting)
+            vectorized_requested = (
+                bool(vectorized_setting)
+                and opponent == "random"
+                and not needs_teacher
+            )
         vectorized_min_batch = int(
             configs.get("vectorized_min_batch_size", 256)
         )
@@ -501,6 +520,29 @@ class AgentTrainer:
                 max_episode_steps=configs["max_episode_steps"],
             )
             observation, info = env.reset(seed)
+            if opponent == "rule_based":
+                opponent_bot = make_bot(
+                    "rule_based",
+                    seed,
+                    mistake_rate=configs.get("opponent_mistake_rate", 0.1),
+                    krips_miss_rate=configs.get(
+                        "opponent_krips_miss_rate", 0.1
+                    ),
+                )
+            else:
+                opponent_bot = RandomBot(seed)
+            teacher_bot = (
+                make_bot(
+                    "rule_based",
+                    seed + 1_000_003,
+                    mistake_rate=configs.get("teacher_mistake_rate", 0.0),
+                    krips_miss_rate=configs.get(
+                        "teacher_krips_miss_rate", 0.0
+                    ),
+                )
+                if needs_teacher
+                else None
+            )
             active.append({
                 "env": env,
                 "episode": Episode(first_episode_number + index, seed),
@@ -508,7 +550,8 @@ class AgentTrainer:
                 "legal_actions": info["legal_actions"],
                 "player_number": info["player_number"],
                 "move_number": 0,
-                "bot": RandomBot(seed),
+                "bot": opponent_bot,
+                "teacher": teacher_bot,
                 "done": False,
                 "agent_off_turn": False,
                 "sequence": (
@@ -520,7 +563,13 @@ class AgentTrainer:
                 "known_cards": {},
             })
 
-        def advance(game: dict, actor: int, off_turn: bool, action: int) -> None:
+        def advance(
+            game: dict,
+            actor: int,
+            off_turn: bool,
+            action: int,
+            teacher_action: int | None = None,
+        ) -> None:
             aux_card_belief = None
             if aux_card_enabled and uses_sequences and actor == 1:
                 belief_game = game["env"].game
@@ -534,6 +583,7 @@ class AgentTrainer:
             next_observation, done, info, move_number = self._apply_step(
                 game["env"], game["episode"], game["observation"], game["legal_actions"],
                 action, actor, off_turn, game["move_number"], aux_card_belief,
+                teacher_action,
             )
             if uses_sequences and actor == 1 and game["sequence"] is not None:
                 state = game["episode"].state_history[-1]
@@ -552,6 +602,7 @@ class AgentTrainer:
                         player_number=state.player_number,
                         off_turn=state.off_turn,
                         aux_card_belief=state.aux_card_belief,
+                        teacher_action=state.teacher_action,
                     )
                 )
             game["move_number"] = move_number
@@ -564,12 +615,25 @@ class AgentTrainer:
             game["legal_actions"] = info["legal_actions"]
             game["player_number"] = info["player_number"]
 
+        def teacher_label(game: dict, off_turn: bool) -> int | None:
+            teacher = game.get("teacher")
+            if teacher is None:
+                return None
+            return bot_action(
+                teacher, game["env"], game["legal_actions"], off_turn
+            )
+
         def prepare_group(group: list[dict]) -> list[dict]:
             for game in group:
                 game["agent_off_turn"] = game["player_number"] == 2
             for game in group:
                 if game["agent_off_turn"]:
-                    action = game["bot"].act(game["legal_actions"])
+                    action = bot_action(
+                        game["bot"],
+                        game["env"],
+                        game["legal_actions"],
+                        False,
+                    )
                     advance(game, 2, False, action)
             return [game for game in group if not game["done"]]
 
@@ -585,10 +649,16 @@ class AgentTrainer:
             group: list[dict], actions: list[int]
         ) -> list[dict]:
             for game, action in zip(group, actions):
-                advance(game, 1, game["agent_off_turn"], action)
+                label = teacher_label(game, game["agent_off_turn"])
+                advance(game, 1, game["agent_off_turn"], action, label)
             for game in group:
                 if not game["agent_off_turn"] and not game["done"]:
-                    action = game["bot"].act_off_turn(game["legal_actions"])
+                    action = bot_action(
+                        game["bot"],
+                        game["env"],
+                        game["legal_actions"],
+                        True,
+                    )
                     advance(game, 2, True, action)
             return prepare_group([game for game in group if not game["done"]])
 
@@ -618,7 +688,12 @@ class AgentTrainer:
 
             for game in active:
                 if game["agent_off_turn"]:
-                    action = game["bot"].act(game["legal_actions"])
+                    action = bot_action(
+                        game["bot"],
+                        game["env"],
+                        game["legal_actions"],
+                        False,
+                    )
                     advance(game, 2, False, action)
 
             agent_games = [game for game in active if not game["done"]]
@@ -627,11 +702,17 @@ class AgentTrainer:
                     agent, agent_games, epsilon, uses_sequences, ring_selection
                 )
                 for game, action in zip(agent_games, actions):
-                    advance(game, 1, game["agent_off_turn"], action)
+                    label = teacher_label(game, game["agent_off_turn"])
+                    advance(game, 1, game["agent_off_turn"], action, label)
 
             for game in active:
                 if not game["agent_off_turn"] and not game["done"]:
-                    action = game["bot"].act_off_turn(game["legal_actions"])
+                    action = bot_action(
+                        game["bot"],
+                        game["env"],
+                        game["legal_actions"],
+                        True,
+                    )
                     advance(game, 2, True, action)
 
             active = [game for game in active if not game["done"]]
@@ -825,6 +906,7 @@ class AgentTrainer:
             configs,
             epsilon=0.0,
             seed=int(configs.get("eval_seed", 424242)),
+            bc_anchor_weight=0.0,
         )
         self.history_buffer = eval_buffer
         self.episode_service = EpisodeService(eval_buffer)
@@ -1233,8 +1315,13 @@ class AgentTrainer:
             n_steps=dtqn_config.get(
                 "n_steps", configs.get("n_steps", 1)
             ),
+            td_lambda=dtqn_config.get("td_lambda", 0.0),
             loss=configs.get("loss", "mse"),
             aux_loss_weight=dtqn_config.get("aux_loss_weight", 0.0),
+            bc_anchor_weight=configs.get(
+                "bc_anchor_weight",
+                dtqn_config.get("bc_anchor_weight", 0.0),
+            ),
             aux_known_loss_weight=dtqn_config.get(
                 "aux_known_loss_weight", 1.0
             ),
@@ -1368,6 +1455,7 @@ class AgentTrainer:
                     player_number=state.player_number,
                     off_turn=state.off_turn,
                     aux_card_belief=state.aux_card_belief,
+                    teacher_action=state.teacher_action,
                 )
                 for state in game["episode"].state_history
                 if state.player_number == 1
@@ -1390,13 +1478,13 @@ class AgentTrainer:
         )
         return sequence
 
-    def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, actor: int, off_turn: bool, move_number: int, aux_card_belief=None) -> tuple:
+    def _apply_step(self, env: KripsEnv, episode: Episode, observation, legal_actions, action: int, actor: int, off_turn: bool, move_number: int, aux_card_belief=None, teacher_action=None) -> tuple:
         next_observation, reward, terminated, truncated, info = env.step(action, off_turn)
         done: bool = terminated or truncated
         episode.add_new_state(
             observation, action, legal_actions, actor, off_turn,
             reward, terminated, truncated, move_number,
-            aux_card_belief,
+            aux_card_belief, teacher_action,
         )
         return next_observation, done, info, move_number + 1
 

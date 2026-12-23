@@ -22,7 +22,8 @@ class Episode:
                     terminated: bool,
                     truncated: bool,
                     move_number: int,
-                    aux_card_belief=None):
+                    aux_card_belief=None,
+                    teacher_action: int | None = None):
         if self._finalized:
             raise RuntimeError(f"Episode {self.episode_id} is finalized; no further steps allowed")
         if (
@@ -43,6 +44,10 @@ class Episode:
             raise ValueError(f"Action {action} is not in legal actions")
         if self.state_history and move_number <= self.state_history[-1].move_number:
             raise ValueError("move_number must be strictly increasing")
+        if teacher_action is not None and teacher_action not in legal_actions:
+            raise ValueError(
+                f"Teacher action {teacher_action} is not in legal actions"
+            )
         self.state_history.append(
             State(
                 state,
@@ -56,6 +61,7 @@ class Episode:
                 off_turn,
                 move_number,
                 aux_card_belief,
+                teacher_action,
             )
         )
     def finalize_episode(self,player_one_outcome:str,player_two_outcome:str,terminal_win,terminal_draw,gamma):
@@ -127,6 +133,7 @@ class Episode:
                     current.player_number,
                     current.off_turn,
                     current.aux_card_belief,
+                    current.teacher_action,
                 )
             )
             next_by_player[current.player_number] = current

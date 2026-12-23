@@ -100,9 +100,13 @@ class SequencePreparer:
             dtype=bool,
         )
         legal_mask = np.zeros((length, action_count), dtype=bool)
+        teacher_actions = np.full(length, -1, dtype=np.int64)
         for row, transition in enumerate(sequence):
             if transition.legal_actions:
                 legal_mask[row, transition.legal_actions] = True
+            teacher_action = getattr(transition, "teacher_action", None)
+            if teacher_action is not None:
+                teacher_actions[row] = int(teacher_action)
 
         next_observations = None
         next_legal_mask = None
@@ -247,7 +251,10 @@ class SequencePreparer:
             "rewards": rewards_final,
             "terminal": terminal,
             "valid": valid,
+            "step_rewards": rewards,
+            "step_terminal": base_terminal,
             "legal_mask": legal_mask,
+            "teacher_actions": teacher_actions,
             "next_observations": next_observations,
             "next_legal_mask": next_legal_mask,
             "future_observations": future_observations,
